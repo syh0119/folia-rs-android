@@ -1,0 +1,28 @@
+[package]
+name = "folia_rs_demo"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "folia_rs_demo"
+crate-type = ["cdylib"]
+
+[dependencies]
+wgpu = { version = "25.0.2", default-features = false, features = ["vulkan", "wgsl"] }
+cosmic-text = { version = "0.14.2", default-features = false, features = ["std", "swash", "shape-run-cache"] }
+bytemuck = { version = "1.25.2", features = ["derive"] }
+glam = "0.29"
+jni = "0.21.1"
+ndk = "0.9.0"
+ndk-sys = "0.6.0"
+raw-window-handle = "0.6.2"
+log = "0.4"
+android_logger = "0.14"
+once_cell = "1.21"
+pollster = "0.4"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

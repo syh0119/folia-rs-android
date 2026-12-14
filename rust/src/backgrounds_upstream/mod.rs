@@ -1,0 +1,447 @@
+#![allow(dead_code, clippy::all)]
+
+// Upstream Techuouo520/Folia-rust shared backgrounds (trimmed to requested 3 modes):
+// 0 = Off (暗场)
+// 1 = Latent (隐现): Paper mesh-gradient + 4x4 Bayer warp dither with cover-derived 6-color palette
+// 2 = Monet (莫奈): exact monet.wgsl with real album cover art (or live Latent canvas fallback) + 240s drift
+
+const LATENT_WGSL: &str = include_str!("shaders/latent.wgsl");
+const MONET_WGSL: &str = include_str!("shaders/monet.wgsl");
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BgMode {
+    Off = 0,
+    Latent = 1,
+    Monet = 2,
+}
+
+impl BgMode {
+    pub fn from_i32(v: i32) -> Self {
+        match v {
+            1 => Self::Latent,
+            2 => Self::Monet,
+            _ => Self::Off,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct LatentUniforms {
+    resolution: [f32; 2],
+    pixel_ratio: f32,
+    mesh_time: f32,
+    dither_time: f32,
+    distortion: f32,
+    swirl: f32,
+    dither_size: f32,
+    dither_opacity: f32,
+    show_mesh: f32,
+    show_dither: f32,
+    overlay: f32,
+    mesh_scale: f32,
+    dither_scale: f32,
+    saturate: f32,
+    brightness: f32,
+    _pad0: f32,
+    _pad1: f32,
+    _pad2: f32,
+    _pad3: f32,
+    dither_back: [f32; 4],
+    dither_front: [f32; 4],
+    overlay_color: [f32; 4],
+    mesh: [[f32; 4]; 6],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct MonetUniforms {
+    size: [f32; 4],
+    drift: [f32; 4],
+    background: [f32; 4],
+    primary: [f32; 4],
+    accent: [f32; 4],
+    placement: [f32; 4],
+}
+
+pub struct UpstreamBackgroundsEngine {
+    latent_pipe: wgpu::RenderPipeline,
+    latent_canvas_pipe: wgpu::RenderPipeline,
+    latent_buf: wgpu::Buffer,
+    latent_bind: wgpu::BindGroup,
+
+    _canvas_tex: wgpu::Texture,
+    canvas_view: wgpu::TextureView,
+
+    cover_tex: Option<wgpu::Texture>,
+    cover_size: (u32, u32),
+    cover_palette: [[f32; 4]; 6],
+    has_cover: bool,
+
+    monet_bgl: wgpu::BindGroupLayout,
+    monet_sampler: wgpu::Sampler,
+    monet_pipe: wgpu::RenderPipeline,
+    monet_buf: wgpu::Buffer,
+    monet_bind: wgpu::BindGroup,
+
+    // Monotonic integrated background clocks (never multiply large song_time by fluctuating audio_power!)
+    mesh_phase: f32,
+    dither_phase: f32,
+    monet_phase: f32,
+    smooth_audio: f32,
+}
+
+impl UpstreamBackgroundsEngine {
+    pub fn new(device: &wgpu::Device, _queue: &wgpu::Queue, format: wgpu::TextureFormat) -> Self {
+        let linear_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("bg_linear_clamp"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+
+        let canvas_format = wgpu::TextureFormat::Rgba8Unorm;
+        let canvas_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("bg_live_canvas"),
+            size: wgpu::Extent3d { width: 640, height: 360, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: canvas_format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let canvas_view = canvas_tex.create_view(&wgpu::TextureViewDescriptor::default());
+
+        let uni_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("bg_uni_bgl"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            }],
+        });
+        let uni_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("bg_uni_pl"),
+            bind_group_layouts: &[&uni_bgl],
+            push_constant_ranges: &[],
+        });
+
+        let latent_mod = shader(device, "bg_latent", LATENT_WGSL);
+        let latent_pipe = fs_pipe(device, &uni_pl, &latent_mod, "vs", "fragment", format, wgpu::BlendState::REPLACE);
+        let latent_canvas_pipe =
+            fs_pipe(device, &uni_pl, &latent_mod, "vs", "fragment", canvas_format, wgpu::BlendState::REPLACE);
+        let latent_buf = uni_buf(device, "bg_latent_uni", std::mem::size_of::<LatentUniforms>() as u64);
+        let latent_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("bg_latent_bg"),
+            layout: &uni_bgl,
+            entries: &[wgpu::BindGroupEntry { binding: 0, resource: latent_buf.as_entire_binding() }],
+        });
+
+        let monet_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("bg_monet_bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let monet_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("bg_monet_pl"),
+            bind_group_layouts: &[&monet_bgl],
+            push_constant_ranges: &[],
+        });
+        let monet_mod = shader(device, "bg_monet", MONET_WGSL);
+        let monet_pipe = fs_pipe(device, &monet_pl, &monet_mod, "vs", "fs", format, wgpu::BlendState::REPLACE);
+        let monet_buf = uni_buf(device, "bg_monet_uni", std::mem::size_of::<MonetUniforms>() as u64);
+        let monet_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("bg_monet_bg"),
+            layout: &monet_bgl,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: monet_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&canvas_view) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&linear_sampler) },
+            ],
+        });
+
+        let default_palette: [[f32; 4]; 6] = [
+            [0.09, 0.11, 0.24, 1.0],
+            [0.24, 0.15, 0.36, 1.0],
+            [0.10, 0.22, 0.34, 1.0],
+            [0.42, 0.24, 0.22, 1.0],
+            [0.14, 0.16, 0.28, 1.0],
+            [0.32, 0.28, 0.48, 1.0],
+        ];
+
+        Self {
+            latent_pipe,
+            latent_canvas_pipe,
+            latent_buf,
+            latent_bind,
+            _canvas_tex: canvas_tex,
+            canvas_view,
+            cover_tex: None,
+            cover_size: (640, 360),
+            cover_palette: default_palette,
+            has_cover: false,
+            monet_bgl,
+            monet_sampler: linear_sampler,
+            monet_pipe,
+            monet_buf,
+            monet_bind,
+            mesh_phase: 12.0,
+            dither_phase: 4.0,
+            monet_phase: 0.0,
+            smooth_audio: 0.0,
+        }
+    }
+
+    pub fn set_cover_art(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, rgba: &[u8], width: u32, height: u32) {
+        if width == 0 || height == 0 || rgba.len() < (width * height * 4) as usize {
+            return;
+        }
+        // Sample 6 balanced points from the album cover for Latent (隐现) mesh palette
+        let coords = [(0.2, 0.2), (0.8, 0.2), (0.5, 0.5), (0.2, 0.8), (0.8, 0.8), (0.5, 0.25)];
+        for (slot, (fx, fy)) in coords.into_iter().enumerate() {
+            let x = ((width as f32 * fx) as u32).min(width - 1);
+            let y = ((height as f32 * fy) as u32).min(height - 1);
+            let idx = ((y * width + x) * 4) as usize;
+            let r = (rgba[idx] as f32 / 255.0).clamp(0.06, 0.92);
+            let g = (rgba[idx + 1] as f32 / 255.0).clamp(0.06, 0.92);
+            let b = (rgba[idx + 2] as f32 / 255.0).clamp(0.06, 0.92);
+            self.cover_palette[slot] = [r, g, b, 1.0];
+        }
+
+        let tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("bg_album_cover"),
+            size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &rgba[..(width * height * 4) as usize],
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(width * 4),
+                rows_per_image: Some(height),
+            },
+            wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+        );
+        let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+        self.monet_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("bg_monet_cover_bg"),
+            layout: &self.monet_bgl,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: self.monet_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&view) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&self.monet_sampler) },
+            ],
+        });
+        self.cover_tex = Some(tex);
+        self.cover_size = (width, height);
+        self.has_cover = true;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn render(
+        &mut self,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &wgpu::TextureView,
+        width: u32,
+        height: u32,
+        mode: BgMode,
+        dt: f32,
+        audio_power: f32,
+    ) {
+        if mode == BgMode::Off || width == 0 || height == 0 {
+            return;
+        }
+        let step_dt = dt.clamp(0.0, 0.05);
+        self.smooth_audio = self.smooth_audio * 0.92 + audio_power.clamp(0.0, 1.0) * 0.08;
+        // Exact upstream `latent.rs` monotonic dt-integration: zero backward jumps or t*audio strobe!
+        self.mesh_phase += step_dt * (0.28 + self.smooth_audio * 0.22);
+        self.dither_phase += step_dt * (0.18 + self.smooth_audio * 0.12);
+        self.monet_phase += step_dt;
+
+        let w = width as f32;
+        let h = height as f32;
+
+        let make_latent = |rw: f32, rh: f32, for_canvas: bool| LatentUniforms {
+            resolution: [rw, rh],
+            pixel_ratio: 1.5,
+            mesh_time: self.mesh_phase,
+            dither_time: self.dither_phase,
+            distortion: 0.80,
+            swirl: 0.35,
+            dither_size: 2.2,
+            dither_opacity: if for_canvas { 0.0 } else { 0.22 },
+            show_mesh: 1.0,
+            show_dither: if for_canvas { 0.0 } else { 1.0 },
+            overlay: if for_canvas { 0.0 } else { 0.24 },
+            mesh_scale: 1.0,
+            dither_scale: 1.0,
+            saturate: if for_canvas { 1.35 } else { 1.12 },
+            brightness: if for_canvas { 1.10 } else { 0.86 },
+            _pad0: 0.0,
+            _pad1: 0.0,
+            _pad2: 0.0,
+            _pad3: 0.0,
+            dither_back: [0.035, 0.035, 0.045, 1.0],
+            dither_front: [0.85, 0.78, 0.96, 1.0],
+            overlay_color: [0.035, 0.035, 0.045, 1.0],
+            mesh: self.cover_palette,
+        };
+
+        match mode {
+            BgMode::Off => {}
+            BgMode::Latent => {
+                let u = make_latent(w, h, false);
+                queue.write_buffer(&self.latent_buf, 0, bytemuck::bytes_of(&u));
+                let mut rpass = clear_pass(encoder, target, "bg_latent_pass", wgpu::Color::BLACK);
+                rpass.set_pipeline(&self.latent_pipe);
+                rpass.set_bind_group(0, &self.latent_bind, &[]);
+                rpass.draw(0..3, 0..1);
+            }
+            BgMode::Monet => {
+                if !self.has_cover {
+                    let cu = make_latent(640.0, 360.0, true);
+                    queue.write_buffer(&self.latent_buf, 0, bytemuck::bytes_of(&cu));
+                    let mut cpass = clear_pass(encoder, &self.canvas_view, "bg_monet_src", wgpu::Color::BLACK);
+                    cpass.set_pipeline(&self.latent_canvas_pipe);
+                    cpass.set_bind_group(0, &self.latent_bind, &[]);
+                    cpass.draw(0..3, 0..1);
+                }
+                let mt = self.monet_phase;
+                let dx = (mt * 0.14).sin() * 0.04;
+                let dy = (mt * 0.11 + 1.2).cos() * 0.03;
+                let sc = 1.08 + 0.04 * (mt * 0.09).sin();
+                let (cw, ch) = if self.has_cover { self.cover_size } else { (640, 360) };
+                let mu = MonetUniforms {
+                    size: [w, h, cw as f32, ch as f32],
+                    drift: [dx, dy, sc, 1.0],
+                    background: [0.035, 0.035, 0.045, 1.0],
+                    primary: [0.95, 0.95, 0.96, 1.0],
+                    accent: self.cover_palette[3],
+                    placement: [0.0, 1.0, 0.0, 0.0],
+                };
+                queue.write_buffer(&self.monet_buf, 0, bytemuck::bytes_of(&mu));
+                let mut rpass = clear_pass(encoder, target, "bg_monet_pass", wgpu::Color::BLACK);
+                rpass.set_pipeline(&self.monet_pipe);
+                rpass.set_bind_group(0, &self.monet_bind, &[]);
+                rpass.draw(0..3, 0..1);
+            }
+        }
+    }
+}
+
+fn shader(device: &wgpu::Device, label: &str, src: &str) -> wgpu::ShaderModule {
+    device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some(label),
+        source: wgpu::ShaderSource::Wgsl(src.into()),
+    })
+}
+
+fn uni_buf(device: &wgpu::Device, label: &str, size: u64) -> wgpu::Buffer {
+    device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some(label),
+        size,
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    })
+}
+
+fn fs_pipe(
+    device: &wgpu::Device,
+    layout: &wgpu::PipelineLayout,
+    module: &wgpu::ShaderModule,
+    vs: &str,
+    fs: &str,
+    format: wgpu::TextureFormat,
+    blend: wgpu::BlendState,
+) -> wgpu::RenderPipeline {
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some(fs),
+        layout: Some(layout),
+        vertex: wgpu::VertexState {
+            module,
+            entry_point: Some(vs),
+            buffers: &[],
+            compilation_options: Default::default(),
+        },
+        fragment: Some(wgpu::FragmentState {
+            module,
+            entry_point: Some(fs),
+            targets: &[Some(wgpu::ColorTargetState {
+                format,
+                blend: Some(blend),
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+            compilation_options: Default::default(),
+        }),
+        primitive: wgpu::PrimitiveState::default(),
+        depth_stencil: None,
+        multisample: wgpu::MultisampleState::default(),
+        multiview: None,
+        cache: None,
+    })
+}
+
+fn clear_pass<'a>(
+    encoder: &'a mut wgpu::CommandEncoder,
+    view: &'a wgpu::TextureView,
+    label: &str,
+    color: wgpu::Color,
+) -> wgpu::RenderPass<'a> {
+    encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        label: Some(label),
+        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            view,
+            resolve_target: None,
+            ops: wgpu::Operations { load: wgpu::LoadOp::Clear(color), store: wgpu::StoreOp::Store },
+        })],
+        depth_stencil_attachment: None,
+        timestamp_writes: None,
+        occlusion_query_set: None,
+    })
+}

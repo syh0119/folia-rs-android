@@ -1,0 +1,9 @@
+[build]
+target = "aarch64-linux-android"
+
+[target.aarch64-linux-android]
+linker = "D:\\WorkBuddy\\_tools\\android-sdk\\ndk\\28.2.13676358\\toolchains\\llvm\\prebuilt\\windows-x86_64\\bin\\aarch64-linux-android29-clang.cmd"
+ar = "D:\\WorkBuddy\\_tools\\android-sdk\\ndk\\28.2.13676358\\toolchains\\llvm\\prebuilt\\windows-x86_64\\bin\\llvm-ar.exe"
+rustflags = [
+    "-C", "link-arg=-Wl,-z,max-page-size=16384",
+]
