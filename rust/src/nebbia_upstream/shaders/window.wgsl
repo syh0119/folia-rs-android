@@ -421,13 +421,11 @@ fn fs(in: VsOut) -> @location(0) vec4<f32> {
         let lobe = u.lobes[i];
         if lobe.z <= 0.0 { continue; }
         let lq = (css - lobe.xy) / max(lobe.zw, vec2<f32>(1.0, 1.0));
-        let r2 = dot(lq, lq);
-        if r2 > 1.0 { continue; }
+        if dot(lq, lq) > 1.0 { continue; }
         let sd = u.lobe_sd[i / 2];
         let pair = select(sd.zw, sd.xy, (i & 1) == 0);
         let bth = 0.3 + (bn - 0.5) * 0.5;
-        let radial = smoothstep(1.0, 0.25, r2);
-        breath = max(breath, smoothstep(bth - 0.2, bth + 0.25, pair.x * radial) * pair.y * radial * 0.7);
+        breath = max(breath, smoothstep(bth - 0.2, bth + 0.25, pair.x) * pair.y * 0.7);
     }
     let dens = u.mist * (0.82 + 0.3 * vnoise(px / 380.0 + vec2<f32>(u.time * 0.015, u.time * 0.015))) * (0.9 + 0.2 * in.uv.y) + breath * 0.9;
     let haze = vec3<f32>(0.70, 0.74, 0.78);

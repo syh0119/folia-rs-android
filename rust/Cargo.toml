@@ -8,6 +8,14 @@ name = "folia_rs_demo"
 crate-type = ["cdylib"]
 
 [dependencies]
+flate2 = "1"
+realfft = "3.5.1"
+rtrb = "0.4.1"
+serde_json = "1"
+folia-lyrics = { git = "https://github.com/Techuouo520/Folia-rust.git", rev = "8ad439f92a635ad1873e3f676951f774e2a85279" }
+folia-core = { git = "https://github.com/Techuouo520/Folia-rust.git", rev = "8ad439f92a635ad1873e3f676951f774e2a85279" }
+
+[target.'cfg(target_os = "android")'.dependencies]
 wgpu = { version = "25.0.2", default-features = false, features = ["vulkan", "wgsl"] }
 cosmic-text = { version = "0.14.2", default-features = false, features = ["std", "swash", "shape-run-cache"] }
 bytemuck = { version = "1.25.2", features = ["derive"] }

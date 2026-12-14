@@ -7,7 +7,7 @@ pub mod lyrics_util;
 pub mod tuning;
 
 mod art;
-mod audio;
+pub(crate) mod audio;
 mod beams;
 mod bloom;
 mod catalog;
@@ -73,57 +73,13 @@ impl UpstreamLumiereEngine {
     }
 
     fn sync_song(&mut self, song: &DemoSong) {
-        use std::hash::{Hash, Hasher};
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        song.duration.to_bits().hash(&mut h);
-        song.lines.len().hash(&mut h);
-        for l in &song.lines {
-            l.full_text.hash(&mut h);
-            l.start.to_bits().hash(&mut h);
-            l.end.to_bits().hash(&mut h);
-        }
-        let key = h.finish();
+        let key = song.revision;
         if key == self.lyrics_key && !self.lyrics.lines.is_empty() {
             return;
         }
         self.lyrics_key = key;
 
-        let mut lines = Vec::with_capacity(song.lines.len());
-        let mut word_timed = false;
-        for l in &song.lines {
-            let mut words = Vec::new();
-            for seg in &l.segments {
-                if !seg.chars.is_empty() {
-                    word_timed = true;
-                    for ch in &seg.chars {
-                        words.push(Word {
-                            text: ch.ch.clone(),
-                            start: f64::from(ch.start),
-                            end: f64::from(ch.end),
-                        });
-                    }
-                }
-            }
-            lines.push(Line {
-                words,
-                start: f64::from(l.start),
-                end: f64::from(l.end),
-                text: l.full_text.clone(),
-                translation: None,
-                romanization: None,
-                song_part: None,
-                block_index: None,
-                is_chorus: matches!(l.mood, ParagraphMood::Chorus),
-                agent_id: None,
-                background_vocals: Vec::new(),
-            });
-        }
-        self.lyrics = Lyrics {
-            lines,
-            title: song.lines.first().map(|l| l.full_text.clone()),
-            artist: None,
-            word_timed,
-        };
+        self.lyrics.clone_from(&song.source);
         let seed_str = format!(
             "folia:{}:{}",
             song.lines.len(),
@@ -154,9 +110,7 @@ impl UpstreamLumiereEngine {
         height: u32,
         song: &DemoSong,
         t: f32,
-        audio_power: f32,
-        audio_bass: f32,
-        audio_treble: f32,
+        audio_frame: AudioFrame,
         has_custom_bg: bool,
     ) {
         self.sync_song(song);
@@ -168,16 +122,6 @@ impl UpstreamLumiereEngine {
         let size = Size::new(logical_w, logical_h);
 
         let tuning = Tuning::DEFAULT;
-        let audio_frame = AudioFrame {
-            power: (audio_power * 220.0).clamp(0.0, 255.0),
-            bass: (audio_bass * 235.0).clamp(0.0, 255.0),
-            low_mid: (audio_power * 180.0).clamp(0.0, 255.0),
-            mid: (audio_power * 170.0).clamp(0.0, 255.0),
-            vocal: (audio_power * 190.0).clamp(0.0, 255.0),
-            treble: (audio_treble * 230.0).clamp(0.0, 255.0),
-            spectrum: [0; 1024],
-            has_spectrum: true,
-        };
         let heard = self.audio.sample(audio::wall_ms(), &audio_frame);
         let seed_str = format!(
             "folia:{}:{}",

@@ -207,6 +207,7 @@ pub fn build_classic_frame(
     song: &DemoSong,
     t: f32,
     audio_power: f32,
+    options: crate::renderer::MotionOptions,
     width: f32,
     height: f32,
     atlas: &mut GlyphAtlas,
@@ -229,27 +230,35 @@ pub fn build_classic_frame(
     let t64 = f64::from(t);
 
     // Official `classic::font_px`: clamp(2.25rem, 6vw, 4.5rem)
-    let font_css = (0.06 * lw).clamp(36.0, 72.0);
+    let font_css = (0.06 * lw).clamp(36.0, 72.0) * options.font_scale;
     let line_height_css = font_css * 1.22;
     let padding_css = 32.0f32;
     let max_line_w_css = (lw - padding_css * 2.0).clamp(1.0, 1152.0);
     let left_css = (lw - max_line_w_css) * 0.5;
 
     // Official `glow::breathing` (period=7.0s, asymmetric 5-keyframe Ease::IN_OUT)
-    let b_phase = t64.rem_euclid(7.0);
+    let chaotic = options.intensity == 2;
+    let calm = options.intensity == 0;
+    let (distance, period, spread, rot_range) = match options.intensity {
+        0 => (10.0, 8.5, 0.0, 0.0),
+        2 => (18.0, 5.8, 60.0, 30.0),
+        _ => (14.0, 7.0, 20.0, 5.0),
+    };
+    let b_phase = t64.rem_euclid(period);
     let b_times = [0.0, 0.25, 0.5, 0.75, 1.0];
-    let breath_y_css = classic_keyframes(&[0.0, -14.0, 0.0, 14.0 * 0.45, 0.0], &b_times, b_phase, 7.0, ClassicEase::InOut);
-    let breath_scale = classic_keyframes(&[1.0, 1.01, 1.0, 0.995, 1.0], &b_times, b_phase, 7.0, ClassicEase::InOut);
+    let breath_y_css = classic_keyframes(&[0.0, -distance, 0.0, distance * 0.45, 0.0], &b_times, b_phase, period, ClassicEase::InOut);
+    let breath_scale = classic_keyframes(&[1.0, 1.01, 1.0, 0.995, 1.0], &b_times, b_phase, period, ClassicEase::InOut);
 
     // Official `glow::visible_lines`: active line + up to 2 leaving lines
-    let active = active_line_idx(song, t);
+    let source = &song.source.lines;
+    let active = folia_lyrics::active_line(source, t64);
     let mut visible: Vec<(usize, f64, f64)> = Vec::new();
-    for back in (1..=2).rev() {
-        if active >= back {
-            let li = active - back;
+    for (li, row) in source.iter().enumerate().rev()
+        .filter(|(i,l)| Some(*i) != active && l.start <= t64).take(2) {
             let prev = &song.lines[li];
-            let next_start = song.lines.get(li + 1).map_or(prev.end, |n| n.start);
-            let exit_at = f64::from(prev.end.min(next_start));
+            let next = source[li+1..].iter().find(|l| l.start > row.start);
+            let end = folia_lyrics::RenderHints::of(row).render_end;
+            let exit_at = next.map_or(end, |n| end.min(n.start));
             let dur_line = (prev.end - prev.start).max(0.0);
             let (exit_dur, exit_sc, ease) = if dur_line < 0.10 {
                 (0.12, 1.02, ClassicEase::Out)
@@ -264,9 +273,8 @@ pub fn build_classic_frame(
                 let sc = classic_tween(1.0, exit_sc, el, exit_dur, ease);
                 visible.push((li, op, sc));
             }
-        }
     }
-    {
+    if let Some(active) = active {
         let cur = &song.lines[active];
         let el = (t64 - f64::from(cur.start)).max(0.0);
         let dur_line = (cur.end - cur.start).max(0.0);
@@ -340,10 +348,8 @@ pub fn build_classic_frame(
         }
 
         // Official `classic::layout::word_configs` (Normal intensity: spread=20, rotate=5, word_spacing=0.7)
-        let spread = 20.0f64;
-        let rot_range = 5.0f64;
         let word_spacing = 0.7f64;
-        let scale_of = |ws: f64| 1.1 + classic_rand64(ws, 4.0) * 0.2;
+        let scale_of = |ws: f64| if chaotic { 0.8 + classic_rand64(ws, 4.0) * 0.6 } else { 1.1 + classic_rand64(ws, 4.0) * 0.2 };
         let x_of = |ws: f64| (classic_rand64(ws, 1.0) - 0.5) * spread * 2.0;
 
         let mut words: Vec<WordItem> = Vec::with_capacity(raw_segs.len());
@@ -361,7 +367,7 @@ pub fn build_classic_frame(
             };
             let overflow = f64::from(w_css) * (cfg_scale * 1.4 - 1.0) * 0.5 + next_w * (next_sc - 1.0) * 0.5;
             let wanted = (overflow + cfg_x - next_x + 0.05 * f64::from(font_css)) * word_spacing;
-            let minimum = 0.12 * f64::from(font_css) * word_spacing;
+            let minimum = (if chaotic { 0.08 } else { 0.12 }) * f64::from(font_css) * word_spacing;
 
             words.push(WordItem {
                 text: txt,
@@ -385,7 +391,7 @@ pub fn build_classic_frame(
             ClassicJustify::Around,
             ClassicJustify::Between,
         ];
-        let justify = JUSTIFIES[((seed.rem_euclid(5.0)).floor() as usize) % 5];
+        let justify = if calm { ClassicJustify::Center } else { JUSTIFIES[(seed % 5.0).floor() as usize % 5] };
 
         // Official `classic::layout::wrap`
         let mut rows: Vec<std::ops::Range<usize>> = Vec::new();
@@ -427,11 +433,7 @@ pub fn build_classic_frame(
 
                 // Official `glow::word_pose`
                 let active_at = wd.start - lookahead;
-                let passed_at = match reveal {
-                    ClassicReveal::Instant => f64::from(line.end),
-                    ClassicReveal::Fast => wd.end.max(wd.start + 0.12),
-                    ClassicReveal::Normal => wd.end.max(wd.start + 0.10),
-                };
+                let passed_at = folia_lyrics::RenderHints::of(&source[idx]).word_active_end(wd.start, wd.end);
                 if t64 < active_at {
                     continue;
                 }
@@ -475,7 +477,7 @@ pub fn build_classic_frame(
                         ClassicReveal::Normal => 0.80,
                     };
                     (
-                        classic_tween(f_op, 0.82, el, 0.50, ClassicEase::Out),
+                        classic_tween(f_op, if chaotic { 0.9 } else { 0.82 }, el, 0.50, ClassicEase::Out),
                         classic_tween(f_sc, wd.cfg_scale, el, 0.50, ClassicEase::Out),
                         classic_tween(f_x, wd.cfg_x, el, 0.50, ClassicEase::Out),
                         classic_tween(f_y, wd.cfg_y, el, 0.50, ClassicEase::Out),

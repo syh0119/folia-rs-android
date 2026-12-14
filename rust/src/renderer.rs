@@ -588,6 +588,15 @@ impl GpuState {
     }
 }
 
+#[derive(Clone, Copy)]
+pub struct MotionOptions {
+    pub intensity: i32,
+    pub font_scale: f32,
+    pub motion: f32,
+    pub ca: f32,
+    pub decor: f32,
+}
+
 pub struct FoliaRenderer {
     instance: wgpu::Instance,
     gpu: Option<GpuState>,
@@ -608,10 +617,15 @@ pub struct FoliaRenderer {
     pending_cover: Option<(Vec<u8>, u32, u32)>,
     pending_cover_hdr: Option<(Vec<u8>, u32, u32)>,
 
+    pub options: MotionOptions,
     pub mode: VisualMode,
     pub bg_mode: BgMode,
     pub paused: bool,
     pub song_time: f32,
+    analyser: crate::analyser::Analyser,
+    last_pcm: Option<Instant>,
+    use_pcm: bool,
+    clock_error: f32,
     pub is_live_line: bool,
     live_prev_line: Option<String>,
     live_seq: usize,
@@ -623,7 +637,7 @@ pub struct FoliaRenderer {
 }
 
 impl FoliaRenderer {
-    pub fn new() -> Self {
+    pub fn new(analyser: crate::analyser::Analyser) -> Self {
         log::info!("Creating wgpu Vulkan instance...");
         let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
             backends: wgpu::Backends::VULKAN,
@@ -653,10 +667,15 @@ impl FoliaRenderer {
             upstream_bg_hdr: None,
             pending_cover: None,
             pending_cover_hdr: None,
+            options: MotionOptions { intensity: 1, font_scale: 1.0, motion: 1.0, ca: 1.0, decor: 1.0 },
             mode: VisualMode::Lumiere,
             bg_mode: BgMode::Latent,
             paused: false,
             song_time: 0.5,
+            analyser,
+            last_pcm: None,
+            use_pcm: false,
+            clock_error: 0.0,
             is_live_line: false,
             live_prev_line: None,
             live_seq: 0,
@@ -702,11 +721,8 @@ impl FoliaRenderer {
 
         gpu.rebuild_swap_pipelines(format);
 
-        let present_mode = if caps.present_modes.contains(&wgpu::PresentMode::Mailbox) {
-            wgpu::PresentMode::Mailbox
-        } else {
-            wgpu::PresentMode::Fifo
-        };
+        // Let the Android compositor pace frames instead of rendering discarded mailbox frames.
+        let present_mode = wgpu::PresentMode::Fifo;
         let alpha_mode = if caps.alpha_modes.contains(&wgpu::CompositeAlphaMode::Opaque) {
             wgpu::CompositeAlphaMode::Opaque
         } else if caps.alpha_modes.contains(&wgpu::CompositeAlphaMode::Inherit) {
@@ -774,6 +790,11 @@ impl FoliaRenderer {
                 position_sec,
                 is_playing
             );
+            self.clock_error = 0.0;
+            self.use_pcm = lrc.trim_start().starts_with('{');
+            self.analyser.reset();
+            self.last_pcm = None;
+            self.last_tick = Instant::now();
             self.song = parsed;
             self.song_time = position_sec.clamp(0.0, self.song.duration);
             self.paused = !is_playing;
@@ -800,13 +821,18 @@ impl FoliaRenderer {
         self.paused = !is_playing;
         if !self.is_live_line {
             let clamped = position_sec.clamp(0.0, self.song.duration);
-            if (self.song_time - clamped).abs() > 0.35 {
+            self.clock_error = clamped - self.song_time;
+            if !is_playing || self.clock_error.abs() >= 0.12 {
+                self.last_tick = Instant::now();
                 self.song_time = clamped;
+                self.clock_error = 0.0;
             }
         }
     }
 
     pub fn use_demo_song(&mut self) {
+        self.use_pcm = false;
+        self.clock_error = 0.0;
         self.song = build_demo_song();
         self.song_time = 0.5;
         self.paused = false;
@@ -816,7 +842,9 @@ impl FoliaRenderer {
 
     pub fn render_frame(&mut self) {
         let frame_start = Instant::now();
-        let dt = frame_start.duration_since(self.last_tick).as_secs_f32().clamp(0.0, 0.05);
+        let elapsed = frame_start.duration_since(self.last_tick).as_secs_f32();
+        // Cap simulation deltas, never the song clock during pipeline compilation.
+        let dt = elapsed.min(0.05);
         self.last_tick = frame_start;
 
         if !self.paused {
@@ -824,7 +852,11 @@ impl FoliaRenderer {
                 // Hold smoothly near end of active live line until next broadcast arrives
                 self.song_time = (self.song_time + dt).min(3.75);
             } else {
-                self.song_time = (self.song_time + dt) % self.song.duration.max(0.5);
+                // Smooth small timing corrections without ever moving backwards.
+                let correction = self.clock_error * (1.0 - (-dt / 0.15).exp());
+                self.clock_error -= correction;
+                let next = self.song_time + elapsed + correction;
+                self.song_time = if self.use_pcm { next.min(self.song.duration) } else { next % self.song.duration.max(0.5) };
             }
         }
 
@@ -847,7 +879,22 @@ impl FoliaRenderer {
         let w = targets.width as f32;
         let h = targets.height as f32;
         let t = self.song_time;
-        let (power, bass, treble) = sample_audio_energy(&self.song, t);
+        let audio = if self.use_pcm {
+            if self.analyser.pending() { self.last_pcm = Some(frame_start); }
+            let fresh = self.last_pcm.is_some_and(|at| at.elapsed().as_millis() < 250);
+            *self.analyser.frame(!self.paused && fresh, crate::lumiere_upstream::audio::wall_ms())
+        } else if self.paused {
+            AudioFrame::SILENT
+        } else {
+            // Standalone preview has no PCM source.
+            let (power, bass, treble) = sample_audio_energy(&self.song, t);
+            AudioFrame {
+                power: power * 220.0, bass: bass * 235.0, treble: treble * 230.0,
+                low_mid: power * 180.0, mid: power * 170.0, vocal: power * 190.0,
+                has_spectrum: true, ..AudioFrame::SILENT
+            }
+        };
+        let (power, bass, treble) = (audio.power / 255.0, audio.bass / 255.0, audio.treble / 255.0);
 
         if self.mode == VisualMode::Sonnet {
             if self.upstream_sonnet.is_none() {
@@ -862,6 +909,7 @@ impl FoliaRenderer {
                     t,
                     dt,
                     power,
+                    self.options,
                 );
                 if self.atlas.dirty {
                     let y0 = self.atlas.dirty_min_y.min(ATLAS_SIZE - 1);
@@ -915,7 +963,8 @@ impl FoliaRenderer {
                             targets.height,
                             self.bg_mode,
                             dt,
-                            power,
+                            &audio,
+                            self.paused,
                         );
                     }
                 } else {
@@ -956,7 +1005,7 @@ impl FoliaRenderer {
                 } else {
                     self.stats_frame_ms * 0.85 + render_ms * 0.15
                 };
-                self.fps_accum += dt.max(0.0001);
+                self.fps_accum += elapsed;
                 self.fps_frames += 1;
                 if self.fps_accum >= 0.4 {
                     self.stats_fps = self.fps_frames as f32 / self.fps_accum;
@@ -989,7 +1038,8 @@ impl FoliaRenderer {
                     &self.song,
                     t,
                     dt,
-                    power,
+                    audio.vocal,
+                    self.options.font_scale,
                 );
                 gpu.queue.submit(Some(encoder.finish()));
                 frame.present();
@@ -1000,7 +1050,7 @@ impl FoliaRenderer {
                 } else {
                     self.stats_frame_ms * 0.85 + render_ms * 0.15
                 };
-                self.fps_accum += dt.max(0.0001);
+                self.fps_accum += elapsed;
                 self.fps_frames += 1;
                 if self.fps_accum >= 0.4 {
                     self.stats_fps = self.fps_frames as f32 / self.fps_accum;
@@ -1044,7 +1094,8 @@ impl FoliaRenderer {
                             targets.height,
                             self.bg_mode,
                             dt,
-                            power,
+                            &audio,
+                            self.paused,
                         );
                     }
                 }
@@ -1057,9 +1108,7 @@ impl FoliaRenderer {
                     targets.height,
                     &self.song,
                     t,
-                    power,
-                    bass,
-                    treble,
+                    audio,
                     has_custom_bg,
                 );
                 gpu.queue.submit(Some(encoder.finish()));
@@ -1071,7 +1120,7 @@ impl FoliaRenderer {
                 } else {
                     self.stats_frame_ms * 0.85 + render_ms * 0.15
                 };
-                self.fps_accum += dt.max(0.0001);
+                self.fps_accum += elapsed;
                 self.fps_frames += 1;
                 if self.fps_accum >= 0.4 {
                     self.stats_fps = self.fps_frames as f32 / self.fps_accum;
@@ -1105,7 +1154,7 @@ impl FoliaRenderer {
                 (0.75, 0.35, 0.65, s_out.bloom_strength, s_out.bloom_tint, Some((s_out.post_res, s_out.post_fx)))
             }
             VisualMode::Classic => {
-                let e = build_classic_frame(&self.song, t, power, w, h, &mut self.atlas, &mut self.quads_scratch);
+                let e = build_classic_frame(&self.song, t, power, self.options, w, h, &mut self.atlas, &mut self.quads_scratch);
                 (e.bloom_threshold, e.bloom_knee, e.bloom_spread, e.bloom_strength, e.bloom_tint, None)
             }
             VisualMode::Nebbia => {
@@ -1208,7 +1257,8 @@ impl FoliaRenderer {
                     targets.height,
                     self.bg_mode,
                     dt,
-                    power,
+                    &audio,
+                    self.paused,
                 );
             }
         }
@@ -1412,7 +1462,7 @@ impl FoliaRenderer {
             self.stats_frame_ms * 0.85 + render_ms * 0.15
         };
 
-        self.fps_accum += dt.max(0.0001);
+        self.fps_accum += elapsed;
         self.fps_frames += 1;
         if self.fps_accum >= 0.4 {
             self.stats_fps = self.fps_frames as f32 / self.fps_accum;
@@ -1534,3 +1584,5 @@ fn create_tex2_bgl(device: &wgpu::Device, label: &str) -> wgpu::BindGroupLayout 
         ],
     })
 }
+
+use crate::lumiere_upstream::core::AudioFrame;

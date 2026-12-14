@@ -85,10 +85,9 @@ pub struct UpstreamBackgroundsEngine {
     monet_bind: wgpu::BindGroup,
 
     // Monotonic integrated background clocks (never multiply large song_time by fluctuating audio_power!)
-    mesh_phase: f32,
-    dither_phase: f32,
-    monet_phase: f32,
-    smooth_audio: f32,
+    elapsed: f64,
+    motion: motion::Motion,
+    drift: drift::Drift,
 }
 
 impl UpstreamBackgroundsEngine {
@@ -219,10 +218,9 @@ impl UpstreamBackgroundsEngine {
             monet_pipe,
             monet_buf,
             monet_bind,
-            mesh_phase: 12.0,
-            dither_phase: 4.0,
-            monet_phase: 0.0,
-            smooth_audio: 0.0,
+            elapsed: 0.0,
+            motion: Default::default(),
+            drift: Default::default(),
         }
     }
 
@@ -292,37 +290,33 @@ impl UpstreamBackgroundsEngine {
         height: u32,
         mode: BgMode,
         dt: f32,
-        audio_power: f32,
+        audio: &AudioFrame,
+        paused: bool,
     ) {
         if mode == BgMode::Off || width == 0 || height == 0 {
             return;
         }
-        let step_dt = dt.clamp(0.0, 0.05);
-        self.smooth_audio = self.smooth_audio * 0.92 + audio_power.clamp(0.0, 1.0) * 0.08;
-        // Exact upstream `latent.rs` monotonic dt-integration: zero backward jumps or t*audio strobe!
-        self.mesh_phase += step_dt * (0.28 + self.smooth_audio * 0.22);
-        self.dither_phase += step_dt * (0.18 + self.smooth_audio * 0.12);
-        self.monet_phase += step_dt;
-
+        self.elapsed += f64::from(dt);
+        let driven = self.motion.drive(audio, paused, self.elapsed * 1000.0, false);
         let w = width as f32;
         let h = height as f32;
 
         let make_latent = |rw: f32, rh: f32, for_canvas: bool| LatentUniforms {
             resolution: [rw, rh],
             pixel_ratio: 1.5,
-            mesh_time: self.mesh_phase,
-            dither_time: self.dither_phase,
-            distortion: 0.80,
-            swirl: 0.35,
-            dither_size: 2.2,
-            dither_opacity: if for_canvas { 0.0 } else { 0.22 },
+            mesh_time: driven.mesh_time,
+            dither_time: driven.dither_time,
+            distortion: 0.8 + driven.power * 0.62,
+            swirl: 0.1 + driven.mid * 0.38,
+            dither_size: (2.5 - driven.bass * 2.5 * 0.34).max(0.5),
+            dither_opacity: if for_canvas { 0.0 } else { (0.55 + driven.bass * 0.25).min(1.0) },
             show_mesh: 1.0,
             show_dither: if for_canvas { 0.0 } else { 1.0 },
-            overlay: if for_canvas { 0.0 } else { 0.24 },
-            mesh_scale: 1.0,
-            dither_scale: 1.0,
-            saturate: if for_canvas { 1.35 } else { 1.12 },
-            brightness: if for_canvas { 1.10 } else { 0.86 },
+            overlay: if for_canvas { 0.0 } else { 0.35 },
+            mesh_scale: 1.025 + driven.power * 0.018,
+            dither_scale: 1.015 + driven.bass * 0.025,
+            saturate: 1.04 + driven.mid * 0.34,
+            brightness: 0.94 + driven.power * 0.16,
             _pad0: 0.0,
             _pad1: 0.0,
             _pad2: 0.0,
@@ -352,18 +346,15 @@ impl UpstreamBackgroundsEngine {
                     cpass.set_bind_group(0, &self.latent_bind, &[]);
                     cpass.draw(0..3, 0..1);
                 }
-                let mt = self.monet_phase;
-                let dx = (mt * 0.14).sin() * 0.04;
-                let dy = (mt * 0.11 + 1.2).cos() * 0.03;
-                let sc = 1.08 + 0.04 * (mt * 0.09).sin();
+                let [dx, dy, sc] = self.drift.at(self.elapsed, 0.5);
                 let (cw, ch) = if self.has_cover { self.cover_size } else { (640, 360) };
                 let mu = MonetUniforms {
                     size: [w, h, cw as f32, ch as f32],
-                    drift: [dx, dy, sc, 1.0],
+                    drift: [dx, dy, sc, 0.74],
                     background: [0.035, 0.035, 0.045, 1.0],
                     primary: [0.95, 0.95, 0.96, 1.0],
                     accent: self.cover_palette[3],
-                    placement: [0.0, 1.0, 0.0, 0.0],
+                    placement: [0.0, 0.0, 0.0, f32::from(self.has_cover)],
                 };
                 queue.write_buffer(&self.monet_buf, 0, bytemuck::bytes_of(&mu));
                 let mut rpass = clear_pass(encoder, target, "bg_monet_pass", wgpu::Color::BLACK);
@@ -445,3 +436,7 @@ fn clear_pass<'a>(
         occlusion_query_set: None,
     })
 }
+
+mod drift;
+mod motion;
+use crate::lumiere_upstream::core::AudioFrame;

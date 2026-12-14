@@ -66,57 +66,13 @@ impl UpstreamNebbiaEngine {
     }
 
     fn sync_song(&mut self, song: &DemoSong) {
-        use std::hash::{Hash, Hasher};
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        song.duration.to_bits().hash(&mut h);
-        song.lines.len().hash(&mut h);
-        for l in &song.lines {
-            l.full_text.hash(&mut h);
-            l.start.to_bits().hash(&mut h);
-            l.end.to_bits().hash(&mut h);
-        }
-        let key = h.finish();
+        let key = song.revision;
         if key == self.lyrics_key && !self.lyrics.lines.is_empty() {
             return;
         }
         self.lyrics_key = key;
 
-        let mut lines = Vec::with_capacity(song.lines.len());
-        let mut word_timed = false;
-        for l in &song.lines {
-            let mut words = Vec::new();
-            for seg in &l.segments {
-                if !seg.chars.is_empty() {
-                    word_timed = true;
-                    for ch in &seg.chars {
-                        words.push(Word {
-                            text: ch.ch.clone(),
-                            start: f64::from(ch.start),
-                            end: f64::from(ch.end),
-                        });
-                    }
-                }
-            }
-            lines.push(Line {
-                words,
-                start: f64::from(l.start),
-                end: f64::from(l.end),
-                text: l.full_text.clone(),
-                translation: None,
-                romanization: None,
-                song_part: None,
-                block_index: None,
-                is_chorus: matches!(l.mood, ParagraphMood::Chorus),
-                agent_id: None,
-                background_vocals: Vec::new(),
-            });
-        }
-        self.lyrics = Lyrics {
-            lines,
-            title: song.lines.first().map(|l| l.full_text.clone()),
-            artist: None,
-            word_timed,
-        };
+        self.lyrics.clone_from(&song.source);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -131,7 +87,8 @@ impl UpstreamNebbiaEngine {
         song: &DemoSong,
         t: f32,
         dt: f32,
-        audio_power: f32,
+        vocal: f32,
+        font_scale: f32,
     ) {
         if width == 0 || height == 0 {
             return;
@@ -140,7 +97,7 @@ impl UpstreamNebbiaEngine {
 
         let step_dt = dt.clamp(0.0, 0.1);
         self.elapsed += step_dt;
-        let raw_vocal = (audio_power * 210.0).clamp(0.0, 255.0);
+        let raw_vocal = vocal.clamp(0.0, 255.0);
         let (energy, floor, peak) = vocal_energy(self.floor, self.peak, raw_vocal, step_dt.max(1.0 / 60.0));
         self.floor = floor;
         self.peak = peak;
@@ -158,7 +115,7 @@ impl UpstreamNebbiaEngine {
                 time: f64::from(t),
                 size,
                 theme: &self.theme,
-                font_scale: 1.0,
+                font_scale,
                 tuning: &self.tuning,
                 energy,
                 elapsed: self.elapsed,

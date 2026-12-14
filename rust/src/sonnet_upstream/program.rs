@@ -361,7 +361,8 @@ pub fn build_program(song: &DemoSong, seed: &str) -> Program {
         if idx > 0 {
             let prev = &prog_lines[idx - 1];
             let gap = pl.start_time - prev.render_end_time;
-            if gap >= gap_threshold && !cur.is_empty() {
+            let boundary = song.lines[idx - 1].paragraph_id != song.lines[idx].paragraph_id;
+            if (boundary || gap >= gap_threshold) && !cur.is_empty() {
                 drafts.extend(split_oversized_draft(std::mem::take(&mut cur)));
             }
         }

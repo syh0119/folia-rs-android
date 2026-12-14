@@ -36,6 +36,8 @@ pub struct LyricLine {
 
 #[derive(Clone, Debug)]
 pub struct DemoSong {
+    pub revision: u64,
+    pub source: folia_core::Lyrics,
     pub duration: f32,
     pub lines: Vec<LyricLine>,
 }
@@ -181,10 +183,7 @@ pub fn build_demo_song() -> DemoSong {
         ),
     ];
 
-    DemoSong {
-        duration: 37.5,
-        lines,
-    }
+    preview(37.5, lines)
 }
 
 fn is_cjk_or_kana(c: char) -> bool {
@@ -274,90 +273,79 @@ fn segment_line_auto(text: &str, start: f32, end: f32) -> Vec<WordSegment> {
     out
 }
 
-fn parse_lrc_timestamp(tag: &str) -> Option<f32> {
-    let parts: Vec<&str> = tag.split(':').collect();
-    if parts.len() != 2 {
-        return None;
-    }
-    let min: f32 = parts[0].trim().parse().ok()?;
-    let sec: f32 = parts[1].trim().parse().ok()?;
-    if min < 0.0 || sec < 0.0 || sec >= 60.0 {
-        return None;
-    }
-    Some(min * 60.0 + sec)
+fn revision() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
-/// Parse standard `[mm:ss.xx]` / `[mm:ss.xxx]` LRC text (from ColorOS Fluid Cloud `lyric_info` or broadcast)
-pub fn build_song_from_lrc(lrc: &str, duration_ms: u64) -> Option<DemoSong> {
-    let mut timed: Vec<(f32, String)> = Vec::new();
-    for raw_line in lrc.lines() {
-        let mut rest = raw_line.trim();
-        let mut timestamps = Vec::new();
-        while rest.starts_with('[') {
-            if let Some(close) = rest.find(']') {
-                let tag = &rest[1..close];
-                if let Some(ts) = parse_lrc_timestamp(tag) {
-                    timestamps.push(ts);
-                    rest = &rest[close + 1..];
-                    continue;
-                }
-            }
-            break;
-        }
-        let text = rest.trim();
-        if !timestamps.is_empty() && !text.is_empty() {
-            for ts in timestamps {
-                timed.push((ts, text.to_string()));
-            }
-        }
-    }
-
-    if timed.is_empty() {
-        return None;
-    }
-    timed.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
-
-    let moods = [
-        ParagraphMood::Breath,
-        ParagraphMood::Verse,
-        ParagraphMood::Chorus,
-        ParagraphMood::Verse,
-        ParagraphMood::Chorus,
-        ParagraphMood::Outro,
-    ];
-
-    let mut lines = Vec::with_capacity(timed.len());
-    for i in 0..timed.len() {
-        let start = timed[i].0;
-        let next_start = if i + 1 < timed.len() {
-            timed[i + 1].0
-        } else {
-            start + 4.5
-        };
-        let end = (next_start - 0.12).clamp(start + 0.9, start + 6.5);
-        let segs = segment_line_auto(&timed[i].1, start, end);
-        if segs.is_empty() {
-            continue;
-        }
-        let para = i / 2;
-        let mood = moods[para % moods.len()];
-        lines.push(make_line(para, mood, segs));
-    }
-
-    if lines.is_empty() {
-        return None;
-    }
-
-    let last_end = lines.last().map(|l| l.end + 2.0).unwrap_or(10.0);
-    let dur_from_meta = if duration_ms > 0 {
-        duration_ms as f32 / 1000.0
-    } else {
-        0.0
+fn preview(duration: f32, lines: Vec<LyricLine>) -> DemoSong {
+    let source = folia_core::Lyrics {
+        lines: lines.iter().map(|l| folia_core::Line {
+            start: l.start.into(), end: l.end.into(), text: l.full_text.clone(),
+            is_chorus: l.mood == ParagraphMood::Chorus,
+            words: l.segments.iter().flat_map(|s| &s.chars).map(|ch| folia_core::Word {
+                text: ch.ch.clone(), start: ch.start.into(), end: ch.end.into(),
+            }).collect(), ..Default::default()
+        }).collect(),
+        word_timed: true, ..Default::default()
     };
-    Some(DemoSong {
-        duration: last_end.max(dur_from_meta).max(5.0),
-        lines,
-    })
+    DemoSong { revision: revision(), duration, lines, source }
+}
+
+/// Preserve native timing and metadata. Only the ticker preview invents a local clock.
+pub fn build_song_from_lrc(lrc: &str, duration_ms: u64) -> Option<DemoSong> {
+    use folia_lyrics::{Format, ParagraphKind, ParagraphParams};
+    let mut source = if lrc.trim_start().starts_with('{') {
+        soda_lyrics(lrc)?
+    } else {
+        let format = lrc.lines().find_map(|s| {
+            let (tag, rest) = s.trim().strip_prefix('[')?.split_once(']')?;
+            let (a, b) = tag.split_once(',')?;
+            a.parse::<u64>().ok()?;
+            b.parse::<u64>().ok()?;
+            Some(if rest.starts_with('(') { Format::Yrc }
+                 else if rest.starts_with('<') { Format::Krc } else { Format::Qrc })
+        }).unwrap_or_else(|| Format::detect(lrc));
+        folia_lyrics::parse(format, lrc, "", "")
+    };
+    source.lines.retain(|l| l.start.is_finite() && l.end.is_finite() && l.end >= l.start);
+    if source.lines.is_empty() { return None; }
+    folia_lyrics::resolve_chorus(Some(&mut source), &[], None);
+    let params = ParagraphParams::DEFAULT;
+    let timeline = folia_lyrics::structure_lines(&source.lines);
+    let drafts = folia_lyrics::draft_paragraphs(&timeline, folia_lyrics::gap_threshold(&source.lines, &params), &params);
+    let mut lines = Vec::with_capacity(source.lines.len());
+    for (id, draft) in drafts.iter().enumerate() {
+        let mood = match folia_lyrics::classify(&draft.lines, id, drafts.len()) {
+            ParagraphKind::Chorus => ParagraphMood::Chorus,
+            ParagraphKind::Outro => ParagraphMood::Outro,
+            ParagraphKind::Breath | ParagraphKind::Break => ParagraphMood::Breath,
+            _ => ParagraphMood::Verse,
+        };
+        for row in &draft.lines {
+            let l = row.line;
+            let words = folia_lyrics::display_words(l, &folia_lyrics::layout_units(l, true));
+            let segments = words.into_iter().map(|w| {
+                let start = w.start as f32;
+                let end = w.end as f32;
+                let count = w.text.chars().count().max(1) as f32;
+                let at = |i: usize| start + (end - start) * i as f32 / count;
+                let chars = w.text.chars().enumerate().map(|(i,c)| CharTiming {
+                    ch: c.to_string(), start: at(i), end: at(i+1),
+                }).collect();
+                WordSegment { start, end, chars, is_word_like: w.text.chars().any(char::is_alphanumeric),
+                    is_keyword: false, text: w.text }
+            }).collect();
+            lines.push(LyricLine { start: l.start as f32, end: l.end as f32, paragraph_id: id,
+                mood: if l.is_chorus { ParagraphMood::Chorus } else { mood },
+                full_text: l.text.clone(), segments });
+        }
+    }
+    if lines.len() != source.lines.len() { return None; }
+    let end = lines.iter().map(|l| l.end).fold(0.0, f32::max);
+    let duration = if duration_ms == 0 { end + 2.0 } else { duration_ms as f32 / 1000.0 };
+    Some(DemoSong { revision: revision(), source, duration: duration.max(0.5), lines })
 }
 
 /// Build a reactive single-line timeline for live status-bar / Fluid Cloud ticker broadcasts.
@@ -400,10 +388,7 @@ pub fn build_live_line_song(
         }
     }
 
-    DemoSong {
-        duration: 8.0,
-        lines,
-    }
+    preview(8.0, lines)
 }
 
 /// Synthetic reactive beat & vocal energy matching the timeline
@@ -430,4 +415,40 @@ pub fn sample_audio_energy(song: &DemoSong, t: f32) -> (f32, f32, f32) {
     let treble = (0.12 + 0.38 * active_boost + 0.10 * chorus_lift).clamp(0.0, 1.0);
     let power = (0.18 + 0.30 * active_boost + 0.16 * bass).clamp(0.0, 1.0);
     (power, bass, treble)
+}
+
+/// Consume SodaPulse's existing stage payload without rounding milliseconds through LRC.
+fn soda_lyrics(json: &str) -> Option<folia_core::Lyrics> {
+    use folia_core::{Line, Lyrics, Word};
+    use serde_json::Value;
+    let payload: Value = serde_json::from_str(json).ok()?;
+    let timings = |v: &Value| {
+        let start = v["t"].as_u64()? as f64 / 1000.0;
+        let duration = v["durationMs"].as_u64().or_else(|| v["d"].as_u64())?.max(1);
+        Some((start, start + duration as f64 / 1000.0))
+    };
+    let mut lines = Vec::new();
+    for row in payload["lines"].as_array()? {
+        let (start, end) = timings(row)?;
+        let text = row["x"].as_str()?.to_owned();
+        if text.trim().is_empty() { continue; }
+        let mut words = Vec::new();
+        for w in row["w"].as_array().into_iter().flatten() {
+            let (start, end) = timings(w)?;
+            words.push(Word { start, end, text: w["x"].as_str()?.to_owned() });
+        }
+        if words.is_empty() {
+            let chars = folia_lyrics::graphemes(&text);
+            let step = (end-start)/chars.len().max(1) as f64;
+            for (i, range) in chars.into_iter().enumerate() {
+                words.push(Word { text: text[range].to_string(), start: start+i as f64*step, end: start+(i+1) as f64*step });
+            }
+        }
+        lines.push(Line { start, end, text, words, translation: row["tr"].as_str().map(str::to_owned),
+            ..Line::default() });
+    }
+    lines.sort_by(|a,b| a.start.total_cmp(&b.start));
+    Some(Lyrics { lines, word_timed: payload["wordTimed"].as_bool().unwrap_or(false),
+        title: payload["title"].as_str().map(str::to_owned),
+        artist: payload["artist"].as_str().map(str::to_owned) })
 }

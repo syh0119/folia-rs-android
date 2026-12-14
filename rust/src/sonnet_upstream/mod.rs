@@ -100,16 +100,7 @@ impl UpstreamSonnetEngine {
     }
 
     fn sync_song(&mut self, song: &DemoSong) {
-        use std::hash::{Hash, Hasher};
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        song.duration.to_bits().hash(&mut h);
-        song.lines.len().hash(&mut h);
-        for l in &song.lines {
-            l.full_text.hash(&mut h);
-            l.start.to_bits().hash(&mut h);
-            l.end.to_bits().hash(&mut h);
-        }
-        let key = h.finish();
+        let key = song.revision;
         if key == self.song_key && !self.program.paragraphs.is_empty() {
             return;
         }
@@ -287,6 +278,7 @@ impl UpstreamSonnetEngine {
         t: f32,
         dt: f32,
         audio_power: f32,
+        options: crate::renderer::MotionOptions,
     ) -> PostUniforms {
         self.elapsed += dt.clamp(0.0, 0.1);
         self.sync_song(song);
@@ -412,7 +404,7 @@ impl UpstreamSonnetEngine {
             cache.base_pivot
         };
 
-        let cam_h = 0.85f32;
+        let cam_h = 0.85f32 * options.motion;
         let base_origin_x = w * if shot.kind == ShotKind::PosterBlocks { 0.5 } else { 0.5 + shot.camera.x };
         let base_origin_y = h
             * if shot.kind == ShotKind::PosterBlocks {
@@ -505,6 +497,10 @@ impl UpstreamSonnetEngine {
             );
         }
 
+        for instance in &mut self.instances {
+            instance.color[3] = (instance.color[3] * options.decor).min(1.0);
+        }
+
         // 4. Glyphs (Official bold Sans-Serif typography + accent drop-shadow glow + CA entry + semi-hero ghosts)
         for g in &cache.glyphs {
             if g.ch.trim().is_empty() || t < g.start_time {
@@ -556,7 +552,7 @@ impl UpstreamSonnetEngine {
 
             // Cyan/Red chromatic aberration during entry settle (collapses cleanly to 0 as s -> 1)
             if g.ca_offset > 0.1 && inv > 0.05 {
-                let n = g.ca_offset * (1.0 - ease_in_out_sonnet(s) * 0.8) * shot_xf.scale;
+                let n = options.ca * g.ca_offset * (1.0 - ease_in_out_sonnet(s) * 0.8) * shot_xf.scale;
                 let ca_a = alpha * inv * if g.role.is_hero_like() { 0.45 } else { 0.25 };
                 self.instances.push(PrimInstance {
                     center: [wx - n, wy + n * 0.5],

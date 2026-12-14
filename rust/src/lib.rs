@@ -1,3 +1,4 @@
+mod analyser;
 mod backgrounds_upstream;
 mod fonts;
 mod layout_extra;
@@ -30,6 +31,7 @@ enum RenderCmd {
     SurfaceChanged { window: NativeWindow, width: u32, height: u32 },
     SurfaceDestroyed(Arc<(Mutex<bool>, std::sync::Condvar)>),
     SetMode(VisualMode),
+    Options(renderer::MotionOptions),
     SetBgMode(BgMode),
     SetCoverArt { rgba: Vec<u8>, width: u32, height: u32 },
     SetPaused(bool),
@@ -62,6 +64,7 @@ struct SharedStats {
 }
 
 struct EngineHandle {
+    pcm: Mutex<rtrb::Producer<f32>>,
     tx: Sender<RenderCmd>,
     stats: Arc<SharedStats>,
 }
@@ -103,12 +106,13 @@ fn start_engine() -> &'static EngineHandle {
             mode: AtomicU8::new(0),
             paused: AtomicBool::new(false),
         });
+        let (pcm, analyser) = analyser::Analyser::pair();
         let stats_bg = Arc::clone(&stats);
 
         thread::Builder::new()
             .name("folia-vk-render".to_string())
             .spawn(move || {
-                let mut renderer = FoliaRenderer::new();
+                let mut renderer = FoliaRenderer::new(analyser);
                 stats_bg.dur_bits.store(renderer.song_duration().to_bits(), Ordering::Relaxed);
                 let mut has_surface = false;
 
@@ -131,6 +135,7 @@ fn start_engine() -> &'static EngineHandle {
                             *done = true;
                             cvar.notify_all();
                         }
+                        RenderCmd::Options(options) => renderer.options = options,
                         RenderCmd::SetMode(m) => {
                             renderer.mode = m;
                             stats_bg.mode.store(m as u8, Ordering::Relaxed);
@@ -187,7 +192,7 @@ fn start_engine() -> &'static EngineHandle {
             })
             .expect("spawn render thread");
 
-        EngineHandle { tx, stats }
+        EngineHandle { tx, stats, pcm: Mutex::new(pcm) }
     })
 }
 
@@ -406,4 +411,28 @@ pub extern "C" fn Java_com_sodapulse_foliarsdemo_NativeBridge_nativePollStats(
     ];
     let _ = env.set_float_array_region(&arr, 0, &data);
     arr.into_raw()
+}
+
+/// The audio thread never waits for Vulkan or allocates a render command.
+#[unsafe(no_mangle)]
+pub extern "C" fn Java_com_sodapulse_foliarsdemo_NativeBridge_nativePushPcm(
+    env: JNIEnv, _class: JClass, samples: jni::objects::JFloatArray,
+) {
+    let Some(engine) = ENGINE.get() else { return };
+    let Ok(mut producer) = engine.pcm.try_lock() else { return };
+    let mut block = [0.0f32; 512];
+    if matches!(env.get_array_length(&samples), Ok(512))
+        && env.get_float_array_region(&samples, 0, &mut block).is_ok() {
+        analyser::push_samples(&mut producer, &block);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn Java_com_sodapulse_foliarsdemo_NativeBridge_nativeOptions(
+    _env: JNIEnv, _class: JClass, intensity: jint, scale: jfloat, motion: jfloat, ca: jfloat, decor: jfloat,
+) {
+    let _ = start_engine().tx.send(RenderCmd::Options(renderer::MotionOptions {
+        intensity: intensity.clamp(0, 2), font_scale: scale.clamp(0.5, 2.0),
+        motion: motion.clamp(0.0, 2.5), ca: ca.clamp(0.0, 2.5), decor: decor.clamp(0.0, 2.5),
+    }));
 }

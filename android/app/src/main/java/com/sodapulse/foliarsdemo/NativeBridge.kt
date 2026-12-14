@@ -18,6 +18,9 @@ object NativeBridge {
     const val BG_LATENT = 1
     const val BG_MONET = 2
 
+    /** A block of 512 mono PCM samples from the playback processor. */
+    external fun nativePushPcm(samples: FloatArray)
+    external fun nativeOptions(intensity: Int, scale: Float, motion: Float, ca: Float, decor: Float)
     external fun nativeInit()
     external fun nativeSurfaceCreated(surface: Surface, width: Int, height: Int, density: Float)
     external fun nativeSurfaceChanged(surface: Surface, width: Int, height: Int, density: Float)
