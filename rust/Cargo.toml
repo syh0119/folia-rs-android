@@ -15,19 +15,20 @@ serde_json = "1"
 folia-lyrics = { git = "https://github.com/Techuouo520/Folia-rust.git", rev = "8ad439f92a635ad1873e3f676951f774e2a85279" }
 folia-core = { git = "https://github.com/Techuouo520/Folia-rust.git", rev = "8ad439f92a635ad1873e3f676951f774e2a85279" }
 
-[target.'cfg(target_os = "android")'.dependencies]
 wgpu = { version = "25.0.2", default-features = false, features = ["vulkan", "wgsl"] }
 cosmic-text = { version = "0.14.2", default-features = false, features = ["std", "swash", "shape-run-cache"] }
 bytemuck = { version = "1.25.2", features = ["derive"] }
 glam = "0.29"
+log = "0.4"
+pollster = "0.4"
+
+[target.'cfg(target_os = "android")'.dependencies]
 jni = "0.21.1"
 ndk = "0.9.0"
 ndk-sys = "0.6.0"
 raw-window-handle = "0.6.2"
-log = "0.4"
 android_logger = "0.14"
 once_cell = "1.21"
-pollster = "0.4"
 
 [profile.release]
 opt-level = 3

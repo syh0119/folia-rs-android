@@ -288,8 +288,6 @@ class MainActivity : Activity(), SurfaceHolder.Callback2 {
         NativeBridge.MODE_SONNET -> "样式:商籁"
         NativeBridge.MODE_CLASSIC -> "样式:流光"
         NativeBridge.MODE_NEBBIA -> "样式:雾笺"
-        NativeBridge.MODE_CAPPELLA -> "样式:群唱"
-        NativeBridge.MODE_DIORAMA -> "样式:镜台"
         else -> "样式:绘光"
     }
 
@@ -332,8 +330,6 @@ class MainActivity : Activity(), SurfaceHolder.Callback2 {
             NativeBridge.MODE_SONNET -> Color.rgb(218, 92, 50)
             NativeBridge.MODE_CLASSIC -> Color.rgb(112, 168, 232)
             NativeBridge.MODE_NEBBIA -> Color.rgb(138, 188, 212)
-            NativeBridge.MODE_CAPPELLA -> Color.rgb(198, 128, 186)
-            NativeBridge.MODE_DIORAMA -> Color.rgb(142, 152, 224)
             else -> Color.rgb(232, 186, 98)
         }
         val activeText = Color.rgb(18, 16, 14)

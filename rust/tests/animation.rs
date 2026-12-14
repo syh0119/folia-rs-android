@@ -61,3 +61,22 @@ fn pcm_drives_bass_and_reset_clears_it() {
     analyser.reset();
     assert_eq!(analyser.frame(true,1.0).bass,0.0);
 }
+
+#[test]
+fn soda_line_only_words_keep_graphemes_and_vocalists() {
+    let data = r#"{"lines":[
+        {"t":4000,"d":1100,"x":"Hello","w":[{"x":"Hel","t":4000,"d":120},{"x":"lo","t":4120,"d":980}]},
+        {"t":100,"d":3000,"x":"Don't stop 风雨","agentId":" singer-a "}
+    ]}"#;
+    let parsed = song(data, 6000).unwrap();
+    let first = &parsed.source.lines[0];
+    assert_eq!(first.agent_id.as_deref(), Some("singer-a"));
+    let names: Vec<_> = first.words.iter().map(|word| word.text.as_str()).collect();
+    assert_eq!(names, ["Don't", "stop", "风", "雨"]);
+    assert!(first.words[0].end < first.words[1].start);
+    assert!((first.words.last().unwrap().end - first.end).abs() < 1e-6);
+    let second = &parsed.source.lines[1];
+    assert_eq!(second.words.len(), 2, "Never regroup a timed Latin syllable");
+    assert_eq!(second.words[0].text, "Hel");
+    assert!((second.words[1].start - 4.120).abs() < 1e-6);
+}

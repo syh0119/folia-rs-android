@@ -2,11 +2,11 @@ mod analyser;
 mod backgrounds_upstream;
 mod fonts;
 mod layout_extra;
-mod layout_lumiere;
-mod layout_sonnet;
 mod lumiere_upstream;
 mod lyrics;
+mod modes;
 mod nebbia_upstream;
+mod quad;
 mod renderer;
 mod shaders;
 mod sonnet_upstream;
@@ -116,7 +116,7 @@ fn start_engine() -> &'static EngineHandle {
                 stats_bg.dur_bits.store(renderer.song_duration().to_bits(), Ordering::Relaxed);
                 let mut has_surface = false;
 
-                let mut handle_cmd = |cmd: RenderCmd, renderer: &mut FoliaRenderer, has_surface: &mut bool| {
+                let handle_cmd = |cmd: RenderCmd, renderer: &mut FoliaRenderer, has_surface: &mut bool| {
                     match cmd {
                         RenderCmd::SurfaceCreated { window, width, height } => {
                             renderer.set_surface(window, width, height);
@@ -428,10 +428,19 @@ pub extern "C" fn Java_com_sodapulse_foliarsdemo_NativeBridge_nativePushPcm(
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn Java_com_sodapulse_foliarsdemo_NativeBridge_nativeModeId(
+    mut env: JNIEnv, _class: JClass, name: JString,
+) -> jint {
+    VisualMode::named(&get_jstring(&mut env, &name)).map_or(-1, |m| m as jint)
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn Java_com_sodapulse_foliarsdemo_NativeBridge_nativeOptions(
     _env: JNIEnv, _class: JClass, intensity: jint, scale: jfloat, motion: jfloat, ca: jfloat, decor: jfloat,
+    translation: jboolean, daylight: jboolean, serif: jboolean, bold: jboolean,
 ) {
     let _ = start_engine().tx.send(RenderCmd::Options(renderer::MotionOptions {
+        translation: translation != 0, daylight: daylight != 0, serif: serif != 0, bold: bold != 0,
         intensity: intensity.clamp(0, 2), font_scale: scale.clamp(0.5, 2.0),
         motion: motion.clamp(0.0, 2.5), ca: ca.clamp(0.0, 2.5), decor: decor.clamp(0.0, 2.5),
     }));

@@ -43,6 +43,7 @@ pub struct GlyphAtlas {
     pub swash_cache: SwashCache,
     pub data: Vec<u8>,
     pub dirty: bool,
+    pub epoch: u64,
     pub dirty_min_y: u32,
     pub dirty_max_y: u32,
     cursor_x: u32,
@@ -80,6 +81,14 @@ impl GlyphAtlas {
     pub fn new() -> Self {
         let mut db = fontdb::Database::new();
         let candidates = [
+            #[cfg(windows)]
+            "C:/Windows/Fonts/msyh.ttc",
+            #[cfg(windows)]
+            "C:/Windows/Fonts/msyhbd.ttc",
+            #[cfg(windows)]
+            "C:/Windows/Fonts/simsun.ttc",
+            #[cfg(windows)]
+            "C:/Windows/Fonts/segoeui.ttf",
             "/system/fonts/NotoSansCJK-Regular.ttc",
             "/system/fonts/SysSans-Hans-Regular.ttf",
             "/system/fonts/SourceSansPro-Bold.ttf",
@@ -99,6 +108,8 @@ impl GlyphAtlas {
         // Fallback scan if empty
         if db.is_empty() {
             db.load_fonts_dir("/system/fonts");
+            #[cfg(not(target_os = "android"))]
+            db.load_system_fonts();
         }
 
         let mut serif_cjk_family: Option<String> = None;
@@ -107,16 +118,16 @@ impl GlyphAtlas {
         for face in db.faces() {
             for (fam, _) in &face.families {
                 let low = fam.to_lowercase();
-                if serif_cjk_family.is_none() && (low.contains("noto serif cjk") || low.contains("oplus-serif")) {
+                if serif_cjk_family.is_none() && (low.contains("simsun") || low.contains("noto serif cjk") || low.contains("oplus-serif")) {
                     serif_cjk_family = Some(fam.clone());
                 }
                 if sans_cjk_family.is_none()
-                    && (low.contains("noto sans cjk") || low.contains("syssans") || low.contains("sans hans") || low.contains("sans sc"))
+                    && (low.contains("microsoft yahei") || low.contains("noto sans cjk") || low.contains("syssans") || low.contains("sans hans") || low.contains("sans sc"))
                 {
                     sans_cjk_family = Some(fam.clone());
                 }
                 if sans_latin_family.is_none()
-                    && (low.contains("source sans") || low.contains("roboto") || low.contains("droid sans"))
+                    && (low.contains("segoe ui") || low.contains("source sans") || low.contains("roboto") || low.contains("droid sans"))
                 {
                     sans_latin_family = Some(fam.clone());
                 }
@@ -138,6 +149,7 @@ impl GlyphAtlas {
             swash_cache,
             data: vec![0u8; (ATLAS_SIZE * ATLAS_SIZE) as usize],
             dirty: false,
+            epoch: 0,
             dirty_min_y: 0,
             dirty_max_y: 0,
             cursor_x: 2,
@@ -155,6 +167,7 @@ impl GlyphAtlas {
         self.cursor_x = 2;
         self.cursor_y = 2;
         self.row_h = 0;
+        self.epoch = self.epoch.wrapping_add(1);
         self.cache.clear();
         self.dirty = true;
         self.dirty_min_y = 0;

@@ -11,8 +11,6 @@ object NativeBridge {
     const val MODE_LUMIERE = 1
     const val MODE_CLASSIC = 2
     const val MODE_NEBBIA = 3
-    const val MODE_CAPPELLA = 4
-    const val MODE_DIORAMA = 5
 
     const val BG_OFF = 0
     const val BG_LATENT = 1
@@ -20,7 +18,11 @@ object NativeBridge {
 
     /** A block of 512 mono PCM samples from the playback processor. */
     external fun nativePushPcm(samples: FloatArray)
-    external fun nativeOptions(intensity: Int, scale: Float, motion: Float, ca: Float, decor: Float)
+    external fun nativeModeId(name: String): Int
+    external fun nativeOptions(
+        intensity: Int, scale: Float, motion: Float, ca: Float, decor: Float,
+        translation: Boolean, daylight: Boolean, serif: Boolean, bold: Boolean,
+    )
     external fun nativeInit()
     external fun nativeSurfaceCreated(surface: Surface, width: Int, height: Int, density: Float)
     external fun nativeSurfaceChanged(surface: Surface, width: Int, height: Int, density: Float)

@@ -438,13 +438,29 @@ fn soda_lyrics(json: &str) -> Option<folia_core::Lyrics> {
             words.push(Word { start, end, text: w["x"].as_str()?.to_owned() });
         }
         if words.is_empty() {
-            let chars = folia_lyrics::graphemes(&text);
-            let step = (end-start)/chars.len().max(1) as f64;
-            for (i, range) in chars.into_iter().enumerate() {
-                words.push(Word { text: text[range].to_string(), start: start+i as f64*step, end: start+(i+1) as f64*step });
+            // Line-only payloads have no word boundaries. Do not animate every
+            // Latin letter as a separate word (especially in Partita/Cadenza).
+            // Preserve graphemes, and never regroup explicit karaoke timings.
+            let ranges = folia_lyrics::graphemes(&text);
+            let step = (end-start)/ranges.len().max(1) as f64;
+            let mut join = false;
+            for (i, range) in ranges.into_iter().enumerate() {
+                let part = &text[range];
+                let western = part.chars().next().is_some_and(|c| {
+                    !is_cjk_or_kana(c) && (c.is_alphanumeric() || matches!(c, '’' | '\''))
+                });
+                let until = start + (i+1) as f64 * step;
+                if western && join && let Some(word) = words.last_mut() {
+                    word.text.push_str(part);
+                    word.end = until;
+                } else if !part.trim().is_empty() {
+                    words.push(Word { text: part.to_owned(), start: start+i as f64*step, end: until });
+                }
+                join = western;
             }
         }
         lines.push(Line { start, end, text, words, translation: row["tr"].as_str().map(str::to_owned),
+            agent_id: row["agentId"].as_str().map(str::trim).filter(|v| !v.is_empty()).map(str::to_owned),
             ..Line::default() });
     }
     lines.sort_by(|a,b| a.start.total_cmp(&b.start));
