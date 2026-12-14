@@ -438,5 +438,5 @@ fn clear_pass<'a>(
 }
 
 mod drift;
-mod motion;
+pub(crate) mod motion;
 use crate::lumiere_upstream::core::AudioFrame;

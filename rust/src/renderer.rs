@@ -19,7 +19,7 @@ use crate::quad::{QuadInstance, QuadStage};
 use crate::shaders::{BLOOM_COMBINE_WGSL, BLOOM_DOWN_WGSL, BLOOM_UP_WGSL};
 use crate::sonnet_upstream::UpstreamSonnetEngine;
 
-const BLOOM_LEVELS: usize = 6;
+const BLOOM_LEVELS: usize = 4;
 
 pub use crate::modes::{MotionOptions, VisualMode};
 
@@ -342,6 +342,7 @@ pub struct FoliaRenderer {
     upstream_sonnet: Option<UpstreamSonnetEngine>,
     upstream_bg: Option<UpstreamBackgroundsEngine>,
     upstream_bg_hdr: Option<UpstreamBackgroundsEngine>,
+    cached_cover: Option<Cover>,
     pending_cover: Option<Cover>,
     pending_cover_hdr: Option<Cover>,
 
@@ -350,10 +351,11 @@ pub struct FoliaRenderer {
     pub bg_mode: BgMode,
     pub paused: bool,
     pub song_time: f32,
+    clock: crate::stability::PlaybackClock,
+    audio_env: crate::stability::AudioEnvelope,
     analyser: crate::analyser::Analyser,
     last_pcm: Option<Instant>,
     use_pcm: bool,
-    clock_error: f32,
     pub is_live_line: bool,
     live_prev_line: Option<String>,
     live_seq: usize,
@@ -391,6 +393,7 @@ impl FoliaRenderer {
             upstream_sonnet: None,
             upstream_bg: None,
             upstream_bg_hdr: None,
+            cached_cover: None,
             pending_cover: None,
             pending_cover_hdr: None,
             options: MotionOptions::default(),
@@ -398,10 +401,11 @@ impl FoliaRenderer {
             bg_mode: BgMode::Latent,
             paused: false,
             song_time: 0.5,
+            clock: crate::stability::PlaybackClock::new(0.5),
+            audio_env: crate::stability::AudioEnvelope::default(),
             analyser,
             last_pcm: None,
             use_pcm: false,
-            clock_error: 0.0,
             is_live_line: false,
             live_prev_line: None,
             live_seq: 0,
@@ -422,8 +426,62 @@ impl FoliaRenderer {
             return;
         }
         let rgba = std::sync::Arc::new(rgba);
-        self.pending_cover_hdr = Some((rgba.clone(), width, height));
-        self.pending_cover = Some((rgba, width, height));
+        let cover = (rgba, width, height);
+        self.cached_cover = Some(cover.clone());
+        self.pending_cover_hdr = Some(cover.clone());
+        self.pending_cover = Some(cover);
+    }
+
+    pub fn set_mode(&mut self, mode: VisualMode) {
+        if self.mode == mode {
+            return;
+        }
+        self.mode = mode;
+        if mode != VisualMode::Lumiere {
+            self.upstream_lumiere = None;
+        }
+        if mode != VisualMode::Nebbia {
+            self.upstream_nebbia = None;
+        }
+        if mode != VisualMode::Sonnet {
+            self.upstream_sonnet = None;
+        }
+        match mode {
+            VisualMode::Lumiere => {
+                self.upstream_bg_hdr = None;
+                if self.upstream_bg.is_none() {
+                    self.pending_cover = self.cached_cover.clone();
+                }
+            }
+            VisualMode::Nebbia => {
+                self.upstream_bg = None;
+                self.upstream_bg_hdr = None;
+            }
+            VisualMode::Sonnet | VisualMode::Classic => {
+                self.upstream_bg = None;
+                if self.upstream_bg_hdr.is_none() {
+                    self.pending_cover_hdr = self.cached_cover.clone();
+                }
+            }
+        }
+    }
+
+    pub fn set_bg_mode(&mut self, bg: BgMode) {
+        if self.bg_mode == bg {
+            return;
+        }
+        self.bg_mode = bg;
+        if bg == BgMode::Off {
+            self.upstream_bg = None;
+            self.upstream_bg_hdr = None;
+        } else {
+            if self.upstream_bg.is_none() {
+                self.pending_cover = self.cached_cover.clone();
+            }
+            if self.upstream_bg_hdr.is_none() {
+                self.pending_cover_hdr = self.cached_cover.clone();
+            }
+        }
     }
 
     pub fn set_surface(&mut self, window: NativeWindow, width: u32, height: u32) {
@@ -515,6 +573,13 @@ impl FoliaRenderer {
         self.surface_cfg = None;
         self.surface = None;
         self._window_keep = None;
+        self.upstream_lumiere = None;
+        self.upstream_nebbia = None;
+        self.upstream_sonnet = None;
+        self.upstream_bg = None;
+        self.upstream_bg_hdr = None;
+        self.pending_cover = self.cached_cover.clone();
+        self.pending_cover_hdr = self.cached_cover.clone();
     }
 
     pub fn song_duration(&self) -> f32 {
@@ -530,13 +595,15 @@ impl FoliaRenderer {
                 position_sec,
                 is_playing
             );
-            self.clock_error = 0.0;
             self.use_pcm = lrc.trim_start().starts_with('{');
             self.analyser.reset();
+            self.audio_env.reset();
             self.last_pcm = None;
             self.last_tick = Instant::now();
             self.song = parsed;
-            self.song_time = position_sec.clamp(0.0, self.song.duration);
+            let clamped = position_sec.clamp(0.0, self.song.duration);
+            self.clock.hard_set(clamped);
+            self.song_time = clamped;
             self.paused = !is_playing;
             self.is_live_line = false;
             self.live_prev_line = None;
@@ -552,6 +619,7 @@ impl FoliaRenderer {
         self.live_seq = self.live_seq.wrapping_add(1);
         self.song = build_live_line_song(prev, clean, next_line, self.live_seq);
         self.live_prev_line = Some(clean.to_string());
+        self.clock.hard_set(0.06);
         self.song_time = 0.06;
         self.paused = !is_playing;
         self.is_live_line = true;
@@ -560,20 +628,18 @@ impl FoliaRenderer {
     pub fn sync_playback(&mut self, position_sec: f32, is_playing: bool) {
         self.paused = !is_playing;
         if !self.is_live_line {
-            let clamped = position_sec.clamp(0.0, self.song.duration);
-            self.clock_error = clamped - self.song_time;
-            if !is_playing || self.clock_error.abs() >= 0.12 {
+            if self.clock.sync(position_sec, self.song.duration, is_playing) {
                 self.last_tick = Instant::now();
-                self.song_time = clamped;
-                self.clock_error = 0.0;
+                self.song_time = self.clock.song_time;
             }
         }
     }
 
     pub fn use_demo_song(&mut self) {
         self.use_pcm = false;
-        self.clock_error = 0.0;
+        self.audio_env.reset();
         self.song = build_demo_song();
+        self.clock.hard_set(0.5);
         self.song_time = 0.5;
         self.paused = false;
         self.is_live_line = false;
@@ -602,20 +668,17 @@ impl FoliaRenderer {
         let dt = elapsed.min(0.05);
         self.last_tick = frame_start;
 
-        if !self.paused {
-            if self.is_live_line {
-                self.song_time = (self.song_time + dt).min(3.75);
-            } else {
-                let correction = self.clock_error * (1.0 - (-dt / 0.15).exp());
-                self.clock_error -= correction;
-                let next = self.song_time + elapsed + correction;
-                self.song_time = if self.use_pcm {
-                    next.min(self.song.duration)
-                } else {
-                    next % self.song.duration.max(0.5)
-                };
-            }
+        // Keep clock strictly monotonic forward while playing; only Replay/Seek sets song_time externally.
+        if (self.song_time - self.clock.song_time).abs() > 0.001 && self.song_time == 0.0 {
+            self.clock.hard_set(0.0);
         }
+        self.song_time = self.clock.advance(
+            dt,
+            self.song.duration,
+            self.is_live_line,
+            self.use_pcm,
+            self.paused,
+        );
 
         let (Some(gpu), Some(surface), Some(targets)) =
             (self.gpu.as_mut(), self.surface.as_ref(), self.targets.as_ref())
@@ -638,7 +701,7 @@ impl FoliaRenderer {
         let w = targets.width as f32;
         let h = targets.height as f32;
         let t = self.song_time;
-        let audio = if self.use_pcm {
+        let raw_audio = if self.use_pcm {
             if self.analyser.pending() {
                 self.last_pcm = Some(frame_start);
             }
@@ -661,7 +724,8 @@ impl FoliaRenderer {
                 ..AudioFrame::SILENT
             }
         };
-        let power = audio.power / 255.0;
+        let audio = self.audio_env.step(&raw_audio, dt, self.paused);
+        let power = self.audio_env.power;
 
         match self.mode {
             VisualMode::Sonnet => {

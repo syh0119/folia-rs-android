@@ -30,7 +30,10 @@ struct CachedShot {
     base_font: f32,
     placements: Vec<Placement>,
     glyphs: Vec<PlacedGlyph>,
-    seg_ranges: Vec<(usize, f32, f32)>,
+    seg_focus_ranges: Vec<(f32, f32)>,
+    seg_glyph_spans: Vec<(usize, usize)>,
+    reveal_done: f32,
+    para_seed: u32,
     base_pivot: (f32, f32),
 }
 
@@ -144,16 +147,28 @@ impl UpstreamSonnetEngine {
         let placements = layout::compute_shot_layout(&line_segs, shot.kind, para.kind, w, h, base_font);
 
         let mut glyphs = Vec::new();
-        let mut seg_ranges = Vec::new();
+        let mut seg_focus_ranges = Vec::new();
+        let mut seg_glyph_spans = Vec::new();
+        let mut reveal_done = shot.end_time;
         for pl in &placements {
             if let Some(seg) = flat_segs.get(pl.segment_index) {
                 let mut gs = layout::expand_placement_glyphs(seg, pl, base_font, shot.start_time, shot.end_time);
-                if pl.role != Role::Decoration && !gs.is_empty() {
-                    seg_ranges.push((pl.segment_index, gs[0].start_time, gs.last().unwrap().start_time));
-                }
+                let span_start = glyphs.len();
+                let is_focus = pl.role != Role::Decoration && !gs.is_empty();
+                let first_t = gs.first().map_or(shot.start_time, |g| g.start_time);
+                let last_t = gs.last().map_or(shot.end_time, |g| g.start_time);
                 glyphs.append(&mut gs);
+                let span_end = glyphs.len();
+                if is_focus {
+                    seg_focus_ranges.push((first_t, last_t));
+                    seg_glyph_spans.push((span_start, span_end));
+                    if last_t > reveal_done {
+                        reveal_done = last_t;
+                    }
+                }
             }
         }
+        let para_seed = hash_str(&format!("{}:{}", self.program.seed, para.id)).wrapping_add((s_idx as u32) * 97);
 
         let base_pivot = if shot.kind == ShotKind::PosterBlocks {
             (0.0, 0.0)
@@ -171,7 +186,10 @@ impl UpstreamSonnetEngine {
             base_font,
             placements,
             glyphs,
-            seg_ranges,
+            seg_focus_ranges,
+            seg_glyph_spans,
+            reveal_done,
+            para_seed,
             base_pivot,
         });
     }
@@ -278,7 +296,7 @@ impl UpstreamSonnetEngine {
         t: f32,
         dt: f32,
         audio_power: f32,
-        options: crate::renderer::MotionOptions,
+        options: crate::modes::MotionOptions,
     ) -> PostUniforms {
         self.elapsed += dt.clamp(0.0, 0.1);
         self.sync_song(song);
@@ -345,8 +363,7 @@ impl UpstreamSonnetEngine {
             cam.rotation += (cam.rotation - ref_cam.rotation) * drift;
         }
 
-        let reveal_done = cache.seg_ranges.iter().map(|r| r.2).fold(shot.end_time, f32::max);
-        let breath_w = reveal_blend(t, reveal_done, 1.2);
+        let breath_w = reveal_blend(t, cache.reveal_done, 1.2);
         if breath_w > 0.0 {
             let phase = ((hash_str(&shot.id) % 1024) as f32 / 1024.0) * TAU;
             let br = camera_breath(t, phase);
@@ -356,27 +373,19 @@ impl UpstreamSonnetEngine {
             cam.rotation += br.rotation * breath_w;
         }
 
-        let ranges: Vec<(f32, f32)> = cache.seg_ranges.iter().map(|&(_, a, b)| (a, b)).collect();
-        let (piv_x, piv_y) = if !ranges.is_empty() {
+        let (piv_x, piv_y) = if !cache.seg_focus_ranges.is_empty() {
             let eval = |sample_t: f32| -> (f32, f32) {
-                let weights = focus_weights(&ranges, sample_t, 0.35);
+                let weights = focus_weights(&cache.seg_focus_ranges, sample_t, 0.35);
                 let mut sx = 0.0f32;
                 let mut sy = 0.0f32;
-                for (idx, &(seg_idx, _, _)) in cache.seg_ranges.iter().enumerate() {
+                for (idx, &(span_start, span_end)) in cache.seg_glyph_spans.iter().enumerate() {
                     let wt = weights[idx];
-                    if wt <= 1e-4 {
+                    if wt <= 1e-4 || span_start >= span_end {
                         continue;
                     }
-                    let seg_gs: Vec<&PlacedGlyph> = cache
-                        .glyphs
-                        .iter()
-                        .filter(|g| g.segment_index == seg_idx && g.role != Role::Decoration)
-                        .collect();
-                    if seg_gs.is_empty() {
-                        continue;
-                    }
-                    let first = seg_gs[0];
-                    let last = seg_gs[seg_gs.len() - 1];
+                    let seg_gs = &cache.glyphs[span_start..span_end];
+                    let first = &seg_gs[0];
+                    let last = &seg_gs[seg_gs.len() - 1];
                     let mid_x = (first.base_x + last.base_x) * 0.5;
                     let mid_y = (first.base_y + last.base_y) * 0.5;
                     let mut gx = first.base_x;
@@ -412,18 +421,17 @@ impl UpstreamSonnetEngine {
             } else {
                 0.48 + shot.camera.y + if s_idx % 2 == 1 { 0.025 } else { -0.025 }
             };
-        let beat_zoom = 1.0 + audio_power.clamp(0.0, 1.0) * 0.025;
         let shot_xf = Transform2D {
             origin_x: base_origin_x + cam.x * w * cam_h,
             origin_y: base_origin_y + cam.y * h * cam_h,
             pivot_x: cache.base_pivot.0 + (piv_x - cache.base_pivot.0) * cam_h,
             pivot_y: cache.base_pivot.1 + (piv_y - cache.base_pivot.1) * cam_h,
-            scale: shot.camera.zoom * (1.0 + (cam.scale - 1.0) * cam_h) * beat_zoom,
+            scale: shot.camera.zoom * (1.0 + (cam.scale - 1.0) * cam_h),
             rot: (shot.camera.rotation + cam.rotation) * cam_h,
         };
 
         // 2. MG geometric background (`bgMG` + `ut` + `fixedGeo`) & parallax decor particles (`Pt`)
-        let para_seed = hash_str(&format!("{}:{}", self.program.seed, para.id)).wrapping_add((s_idx as u32) * 97);
+        let para_seed = cache.para_seed;
         decor::emit_mg_geometry(
             &mut self.instances,
             shot.kind,

@@ -2,8 +2,8 @@
 
 use crate::lumiere_upstream::core::AudioFrame;
 
-const ATTACK: f64 = 0.06;
-const RELEASE: f64 = 0.25;
+const ATTACK: f64 = 0.085;
+const RELEASE: f64 = 0.28;
 
 /// Smoothed levels, each 0–1.
 #[derive(Clone, Copy, Debug, Default)]
@@ -23,7 +23,7 @@ pub struct Sampler {
 
 impl Sampler {
     pub fn sample(&mut self, now_ms: f64, audio: &AudioFrame) -> Heard {
-        let dt = if self.last_ms > 0.0 { ((now_ms - self.last_ms) / 1000.0).clamp(0.0, 0.1) } else { 1.0 };
+        let dt = if self.last_ms > 0.0 { ((now_ms - self.last_ms) / 1000.0).clamp(0.0, 0.05) } else { 1.0 / 60.0 };
         self.last_ms = now_ms;
         if !audio.has_spectrum {
             self.bass = 0.0;
@@ -49,7 +49,6 @@ fn smooth(current: f32, target: f32, dt: f64) -> f32 {
 }
 
 pub fn wall_ms() -> f64 {
-    use once_cell::sync::Lazy;
-    static START: Lazy<std::time::Instant> = Lazy::new(std::time::Instant::now);
-    START.elapsed().as_secs_f64() * 1000.0
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START.get_or_init(std::time::Instant::now).elapsed().as_secs_f64() * 1000.0
 }

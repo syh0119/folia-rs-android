@@ -31,17 +31,17 @@ impl Default for Motion {
     }
 }
 
-pub(super) struct Driven {
-    pub(super) mesh_time: f32,
-    pub(super) dither_time: f32,
-    pub(super) power: f32,
-    pub(super) bass: f32,
-    pub(super) mid: f32,
+pub struct Driven {
+    pub(crate) mesh_time: f32,
+    pub(crate) dither_time: f32,
+    pub(crate) power: f32,
+    pub(crate) bass: f32,
+    pub(crate) mid: f32,
 }
 
 impl Motion {
     /// Advances in 16ms frames. A gap is several of those frames, not one jump.
-    pub(super) fn drive(&self, audio: &AudioFrame, paused: bool, now: f64, still: bool) -> Driven {
+    pub(crate) fn drive(&self, audio: &AudioFrame, paused: bool, now: f64, still: bool) -> Driven {
         let previous = self.last_ms.get();
         let first = previous == 0.0;
         if first {
@@ -61,39 +61,44 @@ impl Motion {
     }
 
     fn step(&self, audio: &AudioFrame, paused: bool, dt_ms: f64, still: bool) {
-        let pause_step = 1.0 - (-dt_ms / 300.0).exp();
-        let playing = ease(self.playing.get(), if paused { 0.0 } else { 1.0 }, pause_step as f32);
+        let dt = ((dt_ms / 1000.0) as f32).clamp(0.0, 0.05);
+        let pause_step = 1.0 - (-dt / 0.30).exp();
+        let playing = ease(self.playing.get(), if paused { 0.0 } else { 1.0 }, pause_step);
         self.playing.set(playing);
         let level = |value: f32| if paused { 0.0 } else { (value / 255.0).clamp(0.0, 1.0) };
-        let power = ease(self.power.get(), level(audio.power), 0.12);
-        let bass = ease(self.bass.get(), level(audio.bass), 0.16);
-        let mid = ease(self.mid.get(), level(audio.mid.max(audio.vocal)), 0.13);
+        let lpf = |cur: f32, target: f32, tau_atk: f32, tau_rel: f32| {
+            let tau = if target > cur { tau_atk } else { tau_rel };
+            ease(cur, target, 1.0 - (-dt / tau).exp())
+        };
+        let power = lpf(self.power.get(), level(audio.power), 0.12, 0.30);
+        let bass = lpf(self.bass.get(), level(audio.bass), 0.14, 0.32);
+        let mid = lpf(self.mid.get(), level(audio.mid.max(audio.vocal)), 0.13, 0.30);
         self.power.set(power);
         self.bass.set(bass);
         self.mid.set(mid);
         let broadband = if paused {
             0.0
         } else {
-            (level(audio.bass) * 0.22
+            (bass * 0.22
                 + level(audio.low_mid) * 0.18
-                + level(audio.mid) * 0.22
-                + level(audio.vocal) * 0.28
-                + level(audio.treble) * 0.1)
+                + mid * 0.50
+                + level(audio.treble) * 0.10)
+                .clamp(0.0, 1.0)
                 .powf(0.55)
         };
-        let rise = ((broadband - self.energy.get()) * 7.0).clamp(0.0, 1.0);
-        let onset = (self.onset.get() * 0.84).max(rise);
-        self.energy.set(broadband);
+        let prev_e = self.energy.get();
+        let energy = lpf(prev_e, broadband, 0.10, 0.25);
+        let rise = ((energy - prev_e) * 2.5).clamp(0.0, 1.0);
+        let onset = lpf(self.onset.get(), rise, 0.08, 0.28);
+        self.energy.set(energy);
         self.onset.set(onset);
-        let target = (broadband * 0.42 + onset * 0.85).clamp(0.0, 1.0);
-        let follow = if target > self.beat_speed.get() { 0.42 } else { 0.14 };
-        let beat_speed = ease(self.beat_speed.get(), target, follow);
+        let target = (energy * 0.45 + onset * 0.45).clamp(0.0, 1.0);
+        let beat_speed = lpf(self.beat_speed.get(), target, 0.12, 0.30);
         self.beat_speed.set(beat_speed);
         let mesh_speed =
-            if still { 0.0 } else { shader_speed(0.3, 2.0, beat_speed, playing) };
+            if still { 0.0 } else { shader_speed(0.3, 1.6, beat_speed, playing) };
         let dither_speed =
-            if still { 0.0 } else { shader_speed(0.1, 1.2, beat_speed, playing) };
-        let dt = (dt_ms / 1000.0) as f32;
+            if still { 0.0 } else { shader_speed(0.1, 1.0, beat_speed, playing) };
         self.mesh_time.set(self.mesh_time.get() + dt * mesh_speed);
         self.dither_time.set(self.dither_time.get() + dt * dither_speed);
     }

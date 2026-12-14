@@ -7,10 +7,15 @@ mod lyrics;
 mod modes;
 mod nebbia_upstream;
 mod quad;
+#[cfg(target_os = "android")]
 mod renderer;
 mod shaders;
 mod sonnet_upstream;
+mod stability;
 
+#[cfg(target_os = "android")]
+mod android_jni {
+use super::*;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
@@ -137,11 +142,11 @@ fn start_engine() -> &'static EngineHandle {
                         }
                         RenderCmd::Options(options) => renderer.options = options,
                         RenderCmd::SetMode(m) => {
-                            renderer.mode = m;
+                            renderer.set_mode(m);
                             stats_bg.mode.store(m as u8, Ordering::Relaxed);
                         }
                         RenderCmd::SetBgMode(bg) => {
-                            renderer.bg_mode = bg;
+                            renderer.set_bg_mode(bg);
                         }
                         RenderCmd::SetCoverArt { rgba, width, height } => {
                             renderer.set_cover_art(rgba, width, height);
@@ -181,10 +186,26 @@ fn start_engine() -> &'static EngineHandle {
                     }
 
                     if has_surface {
+                        let frame_t0 = std::time::Instant::now();
                         renderer.render_frame();
                         stats_bg.fps_bits.store(renderer.stats_fps.to_bits(), Ordering::Relaxed);
                         stats_bg.ms_bits.store(renderer.stats_frame_ms.to_bits(), Ordering::Relaxed);
                         stats_bg.time_bits.store(renderer.song_time.to_bits(), Ordering::Relaxed);
+                        let effective_fps: u32 = if renderer.paused { 15 } else { 60 };
+                        let budget = Duration::from_secs_f64(1.0 / f64::from(effective_fps));
+                        let deadline = frame_t0 + budget;
+                        while let Some(rem) = deadline.checked_duration_since(std::time::Instant::now()) {
+                            match rx.recv_timeout(rem) {
+                                Ok(cmd) => {
+                                    let was_paused = renderer.paused;
+                                    handle_cmd(cmd, &mut renderer, &mut has_surface);
+                                    if !has_surface || (was_paused && !renderer.paused) {
+                                        break;
+                                    }
+                                }
+                                Err(_) => break,
+                            }
+                        }
                     } else if let Ok(cmd) = rx.recv_timeout(Duration::from_millis(16)) {
                         handle_cmd(cmd, &mut renderer, &mut has_surface);
                     }
@@ -444,4 +465,5 @@ pub extern "C" fn Java_com_sodapulse_foliarsdemo_NativeBridge_nativeOptions(
         intensity: intensity.clamp(0, 2), font_scale: scale.clamp(0.5, 2.0),
         motion: motion.clamp(0.0, 2.5), ca: ca.clamp(0.0, 2.5), decor: decor.clamp(0.0, 2.5),
     }));
+}
 }
