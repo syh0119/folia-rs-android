@@ -127,10 +127,6 @@ fn is_cjk_char(c: char) -> bool {
         || (0xAC00..=0xD7AF).contains(&u)
 }
 
-fn is_word_like_str(s: &str) -> bool {
-    s.chars().any(|c| c.is_alphanumeric() || is_cjk_char(c))
-}
-
 /// Official `se(line)` word/character segmentation:
 /// CJK characters become individual timed segments (matching `Intl.Segmenter` + karaoke per-char timing
 /// in official Sonnet PV typography), while Latin/numeric tokens stay grouped as whole words (`QQ`, `NaYo`).

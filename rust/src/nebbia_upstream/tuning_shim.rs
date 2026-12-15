@@ -150,8 +150,4 @@ impl Values {
         }
         false
     }
-
-    pub fn hash_key(&self) -> u64 {
-        0xAEBB_1A01
-    }
 }

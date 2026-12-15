@@ -35,13 +35,6 @@ pub struct Shot {
     pub local: u16,
 }
 
-impl Shot {
-    /// The original id of the cast light position, such as `caustic-drift`.
-    pub fn profile_kind(&self) -> &'static str {
-        PROFILES[self.profile].kind
-    }
-}
-
 /// One paragraph of the program, before any seamless merge.
 #[derive(Clone, Copy)]
 pub struct Span {

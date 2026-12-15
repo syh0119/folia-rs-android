@@ -119,7 +119,6 @@ impl UpstreamNebbiaEngine {
                 tuning: &self.tuning,
                 energy,
                 elapsed: self.elapsed,
-                publish_blur: false,
                 see_through: false,
                 daylight: false,
                 smart: SmartBeat::default(),

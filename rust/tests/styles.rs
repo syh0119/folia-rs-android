@@ -100,6 +100,7 @@ fn classic_frames_are_finite_and_smooth_across_seeks_and_intensities() {
             assert!(!quads.is_empty(), "classic emitted no glyphs at t={t}");
             assert!(quads.len() < quad::MAX_QUADS);
             for q in &quads {
+                assert_eq!(&q.params[1..], &[0.0; 3], "glyph-only quad at t={t}");
                 for n in bytemuck::cast_slice::<QuadInstance, f32>(std::slice::from_ref(q)) {
                     assert!(n.is_finite(), "non-finite quad at t={t}: {q:?}");
                 }

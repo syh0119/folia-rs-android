@@ -43,7 +43,6 @@ pub struct GlyphAtlas {
     pub swash_cache: SwashCache,
     pub data: Vec<u8>,
     pub dirty: bool,
-    pub epoch: u64,
     pub dirty_min_y: u32,
     pub dirty_max_y: u32,
     cursor_x: u32,
@@ -149,7 +148,6 @@ impl GlyphAtlas {
             swash_cache,
             data: vec![0u8; (ATLAS_SIZE * ATLAS_SIZE) as usize],
             dirty: false,
-            epoch: 0,
             dirty_min_y: 0,
             dirty_max_y: 0,
             cursor_x: 2,
@@ -167,53 +165,10 @@ impl GlyphAtlas {
         self.cursor_x = 2;
         self.cursor_y = 2;
         self.row_h = 0;
-        self.epoch = self.epoch.wrapping_add(1);
         self.cache.clear();
         self.dirty = true;
         self.dirty_min_y = 0;
         self.dirty_max_y = ATLAS_SIZE;
-    }
-
-    fn attrs_for<'a>(&'a self, ch: &str, style: FontStyleKind) -> Attrs<'a> {
-        let is_cjk = ch.chars().any(|c| {
-            let u = c as u32;
-            (0x3000..=0x9FFF).contains(&u) || (0xAC00..=0xD7AF).contains(&u) || (0xF900..=0xFAFF).contains(&u)
-        });
-
-        match style {
-            FontStyleKind::SerifBold => {
-                let fam = if is_cjk {
-                    self.serif_cjk_family.as_deref().map_or(Family::Serif, Family::Name)
-                } else {
-                    Family::Serif
-                };
-                Attrs::new().family(fam).weight(Weight::BOLD)
-            }
-            FontStyleKind::SerifRegular => {
-                let fam = if is_cjk {
-                    self.serif_cjk_family.as_deref().map_or(Family::Serif, Family::Name)
-                } else {
-                    Family::Serif
-                };
-                Attrs::new().family(fam).weight(Weight::NORMAL)
-            }
-            FontStyleKind::SansBold => {
-                let fam = if is_cjk {
-                    self.sans_cjk_family.as_deref().map_or(Family::SansSerif, Family::Name)
-                } else {
-                    self.sans_latin_family.as_deref().map_or(Family::SansSerif, Family::Name)
-                };
-                Attrs::new().family(fam).weight(Weight::BOLD)
-            }
-            FontStyleKind::SansRegular => {
-                let fam = if is_cjk {
-                    self.sans_cjk_family.as_deref().map_or(Family::SansSerif, Family::Name)
-                } else {
-                    self.sans_latin_family.as_deref().map_or(Family::SansSerif, Family::Name)
-                };
-                Attrs::new().family(fam).weight(Weight::NORMAL)
-            }
-        }
     }
 
     pub fn get_or_rasterize(
@@ -352,35 +307,5 @@ impl GlyphAtlas {
 
         self.cache.insert(key, entry);
         entry
-    }
-
-    pub fn measure_word(&mut self, text: &str, font_px: f32, style: FontStyleKind, vertical: bool) -> (f32, f32) {
-        if text.trim().is_empty() {
-            return (font_px * 0.28, font_px * 1.1);
-        }
-        if vertical {
-            let mut total_h = 0.0_f32;
-            let mut max_w = font_px * 0.85;
-            for ch in text.chars() {
-                let mut buf = [0u8; 4];
-                let s = ch.encode_utf8(&mut buf);
-                let g = self.get_or_rasterize(s, font_px, style);
-                let scale = font_px / g.bucket_px;
-                let adv = g.advance * scale;
-                total_h += font_px * 1.04;
-                max_w = max_w.max(adv * 1.05);
-            }
-            (max_w, total_h.max(font_px))
-        } else {
-            let mut total_w = 0.0_f32;
-            for ch in text.chars() {
-                let mut buf = [0u8; 4];
-                let s = ch.encode_utf8(&mut buf);
-                let g = self.get_or_rasterize(s, font_px, style);
-                let scale = font_px / g.bucket_px;
-                total_w += g.advance * scale;
-            }
-            (total_w.max(font_px * 0.4), font_px * 1.18)
-        }
     }
 }

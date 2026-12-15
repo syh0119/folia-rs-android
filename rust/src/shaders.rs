@@ -15,17 +15,13 @@ struct InstanceIn {
     @location(1) half_size: vec2<f32>,
     @location(2) uv_rect: vec4<f32>,
     @location(3) color: vec4<f32>,
-    @location(4) params: vec4<f32>, // rot, kind, softness, extra
+    @location(4) params: vec4<f32>, // rotation, then three padding components
 };
 
 struct VsOut {
     @builtin(position) pos: vec4<f32>,
-    @location(0) local: vec2<f32>,
     @location(1) uv: vec2<f32>,
-    @location(2) uv_rect: vec4<f32>,
-    @location(3) half_size: vec2<f32>,
     @location(4) color: vec4<f32>,
-    @location(5) params: vec4<f32>,
 };
 
 @vertex
@@ -56,73 +52,14 @@ fn vs_main(
     let uv01 = c_pt * 0.5 + 0.5;
     var out: VsOut;
     out.pos = vec4<f32>(ndc, 0.0, 1.0);
-    out.local = p_local;
     out.uv = mix(inst.uv_rect.xy, inst.uv_rect.zw, uv01);
-    out.uv_rect = inst.uv_rect;
-    out.half_size = inst.half_size;
     out.color = inst.color;
-    out.params = inst.params;
     return out;
 }
 
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
-    let kind = i32(in.params.y + 0.5);
-    var alpha = in.color.a;
-
-    if (kind == 0) {
-        let cov = textureSampleLevel(glyph_tex, glyph_samp, in.uv, 0.0).r;
-        alpha *= cov;
-    } else if (kind == 1) {
-        let radius = in.uv_rect.x;
-        let stroke_w = in.uv_rect.y;
-        let q = abs(in.local) - (in.half_size - vec2<f32>(radius));
-        let d = length(max(q, vec2<f32>(0.0))) + min(max(q.x, q.y), 0.0) - radius;
-        if (stroke_w > 0.0) {
-            let sd = abs(d + stroke_w * 0.5) - stroke_w * 0.5;
-            alpha *= 1.0 - smoothstep(-0.7, 0.8, sd);
-        } else {
-            alpha *= 1.0 - smoothstep(-0.7, 0.8, d);
-        }
-    } else if (kind == 2) {
-        let r = length(in.local);
-        let max_r = min(in.half_size.x, in.half_size.y) - 1.5;
-        let w = max(in.uv_rect.x, 1.0);
-        let d_ring = abs(r - (max_r - w * 0.5)) - w * 0.5;
-        var mask = 1.0 - smoothstep(-0.8, 0.9, d_ring);
-        let sweep = in.uv_rect.z;
-        if (sweep < 6.27) {
-            var ang = atan2(in.local.y, in.local.x) - in.uv_rect.y;
-            ang = ang - floor(ang / 6.2831853) * 6.2831853;
-            mask *= smoothstep(-0.04, 0.02, ang) * (1.0 - smoothstep(sweep - 0.02, sweep + 0.04, ang));
-        }
-        let dash = in.uv_rect.w;
-        if (dash > 0.5) {
-            let ang = atan2(in.local.y, in.local.x);
-            let seg_f = fract(ang / 6.2831853 * dash);
-            mask *= smoothstep(0.02, 0.08, seg_f) * (1.0 - smoothstep(0.45, 0.52, seg_f));
-        }
-        alpha *= mask;
-    } else if (kind == 3) {
-        let r = length(in.local) / max(min(in.half_size.x, in.half_size.y), 1.0);
-        let soft = clamp(in.params.z, 0.05, 0.95);
-        let disc = 1.0 - smoothstep(1.0 - soft, 1.0, r);
-        let rim = smoothstep(0.55, 0.88, r) * (1.0 - smoothstep(0.88, 1.0, r)) * in.params.w;
-        alpha *= clamp(disc * 0.82 + rim * 0.55, 0.0, 1.0);
-    } else if (kind == 4) {
-        let p = in.local / max(in.half_size, vec2<f32>(1.0));
-        let dist = length(p);
-        let core = exp(-dist * dist * 16.0);
-        let rays = exp(-abs(p.x) * 14.0) * exp(-abs(p.y) * 2.4)
-                 + exp(-abs(p.y) * 14.0) * exp(-abs(p.x) * 2.4);
-        let mask = clamp((core + rays * 0.85) * (1.0 - smoothstep(0.75, 1.0, dist)), 0.0, 1.0);
-        alpha *= mask;
-    } else if (kind == 5) {
-        let r = max(in.half_size.y, 0.5);
-        let dx = max(abs(in.local.x) - max(in.half_size.x - r, 0.0), 0.0);
-        let d = length(vec2<f32>(dx, in.local.y)) - r * 0.72;
-        alpha *= 1.0 - smoothstep(-0.65, 0.65, d);
-    }
+    let alpha = in.color.a * textureSampleLevel(glyph_tex, glyph_samp, in.uv, 0.0).r;
 
     if (alpha <= 0.001) {
         discard;

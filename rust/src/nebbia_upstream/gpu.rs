@@ -3,19 +3,7 @@
 
 use bytemuck::{Pod, Zeroable};
 use crate::lumiere_upstream::compat::{Rectangle, Size};
-use std::sync::Weak;
-#[cfg(feature = "dev")]
-use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicBool, Ordering};
-
-#[cfg(feature = "dev")]
-static LIVE_SLOTS: AtomicUsize = AtomicUsize::new(0);
-
-/// Renderers owned by widgets that are still alive. Release builds omit the counter.
-#[cfg(feature = "dev")]
-pub fn live_slots() -> usize {
-    LIVE_SLOTS.load(Ordering::Relaxed)
-}
 
 use crate::lumiere_upstream::core::Theme;
 
@@ -72,8 +60,6 @@ pub struct Pass {
     pub drops: Vec<super::place::Drop>,
     /// Local environment time advanced this frame, independent of lyric seeks, clamped to 100 ms.
     pub elapsed: f32,
-    /// The playing page publishes into the shared glass source. A second scene must not replace it.
-    pub publish_blur: bool,
     pub(super) knobs: Knobs,
     pub(super) ice: Vec<[f32; 6]>,
     pub(super) sweeps: Vec<place::WetSegment>,
@@ -103,48 +89,11 @@ pub(super) struct FrameIn<'a> {
     pub tuning: &'a crate::nebbia_upstream::tuning_shim::Values,
     pub energy: f32,
     pub elapsed: f32,
-    pub publish_blur: bool,
     pub see_through: bool,
     pub daylight: bool,
     pub smart: crate::lumiere_upstream::core::SmartBeat<'a>,
     pub voice: &'a mut super::beats::VocalRain,
     pub motion: &'a mut super::beats::Motion,
-}
-
-/// One frame: lays out the song (cached), collects this frame's wipes and drops, fills the uniforms.
-pub fn frame(
-    lyrics: &crate::lumiere_upstream::core::Lyrics,
-    time: f64,
-    size: Size,
-    theme: &Theme,
-    font_scale: f32,
-    tuning: &crate::nebbia_upstream::tuning_shim::Values,
-    energy: f32,
-) -> Pass {
-    let mut paint = place::Paint::default();
-    let mut voice = super::beats::VocalRain::default();
-    let mut motion = super::beats::Motion::default();
-    frame_in(
-        FrameIn {
-            render_scale: 1.0,
-            static_mode: false,
-            lyrics,
-            time,
-            size,
-            theme,
-            font_scale,
-            tuning,
-            energy,
-            elapsed: 0.0,
-            publish_blur: false,
-            see_through: false,
-            daylight: false,
-            smart: Default::default(),
-            voice: &mut voice,
-            motion: &mut motion,
-        },
-        &mut paint,
-    )
 }
 
 pub(super) fn frame_in(frame: FrameIn<'_>, paint: &mut place::Paint) -> Pass {
@@ -159,7 +108,6 @@ pub(super) fn frame_in(frame: FrameIn<'_>, paint: &mut place::Paint) -> Pass {
         tuning,
         energy,
         elapsed,
-        publish_blur,
         see_through,
         daylight,
         smart,
@@ -269,7 +217,6 @@ pub(super) fn frame_in(frame: FrameIn<'_>, paint: &mut place::Paint) -> Pass {
         },
         segments,
         drops,
-        publish_blur,
         elapsed: elapsed.clamp(0.0, 0.1),
         knobs,
         ice,
@@ -359,14 +306,9 @@ pub struct Renderer {
     active_snow: bool,
     active_dew: bool,
     mask_segments: Vec<super::place::Segment>,
-    stamp: u64,
     environment: [f32; 2],
-    environment_frame: u64,
     encode: bool,
     bounds: [f32; 4],
-    device: wgpu::Device,
-    queue: wgpu::Queue,
-    format: wgpu::TextureFormat,
 }
 
 impl Renderer {
@@ -516,14 +458,9 @@ impl Renderer {
             active_snow: false,
             active_dew: false,
             mask_segments: Vec::new(),
-            stamp: 0,
             environment: [-1.0; 2],
-            environment_frame: 0,
             encode: format.is_srgb(),
             bounds: [0.0; 4],
-            device: device.clone(),
-            queue: queue.clone(),
-            format,
         }
     }
 
@@ -537,16 +474,6 @@ impl Renderer {
             self.condensation = Default::default();
             self.fireflies = Default::default();
         }
-        if pass.elapsed > 0.0 {
-            self.environment_frame = self.environment_frame.wrapping_add(1);
-        }
-        use std::hash::Hasher;
-        let mut hash = std::hash::DefaultHasher::new();
-        hash.write(bytemuck::bytes_of(&uniforms));
-        hash.write(bytemuck::cast_slice(&pass.segments));
-        hash.write(bytemuck::cast_slice(&pass.drops));
-        hash.write_u64(self.environment_frame);
-        self.stamp = hash.finish();
         queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(&uniforms));
         self.bounds = bounds;
         let [width, height] = uniforms.resolution;
@@ -713,9 +640,6 @@ impl Renderer {
             self.particles.render(encoder, target, self.bounds, clip);
         }
     }
-
-    /// The same window pass, into the glass blur's quarter-resolution picture.
-    fn paint_blur(&self, _encoder: &mut wgpu::CommandEncoder, _window: [f32; 2]) {}
 
     fn instanced(
         &self,

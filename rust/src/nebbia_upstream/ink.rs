@@ -3,7 +3,7 @@
 // Zhang-Suen and trace). Both load on background threads against iced's shared font system.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock, mpsc};
 
 use cosmic_text::{
@@ -97,20 +97,6 @@ pub fn warm(lyrics: &crate::lumiere_upstream::core::Lyrics) {
     let _ = worker().send(chars);
 }
 
-/// True once the stroke-order data has been tried and every character of this song stored, ready or not.
-pub fn glyphs_settled(lyrics: &crate::lumiere_upstream::core::Lyrics) -> bool {
-    if !STROKES_TRIED.load(Ordering::Acquire) {
-        return false;
-    }
-    let map = glyphs().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    lyrics
-        .lines
-        .iter()
-        .flat_map(|line| line.text.chars())
-        .filter(|ch| !ch.is_whitespace())
-        .all(|ch| map.contains_key(&ch))
-}
-
 pub fn epoch() -> u64 {
     EPOCH.load(Ordering::Relaxed)
 }
@@ -149,7 +135,6 @@ fn doodle_ink() -> std::sync::Arc<Ink> {
 
 static EPOCH: AtomicU64 = AtomicU64::new(1);
 static STROKES_EPOCH: AtomicU64 = AtomicU64::new(0);
-static STROKES_TRIED: AtomicBool = AtomicBool::new(false);
 
 /// Changes once, when the stroke-order data arrives: layouts that size characters by stroke count redo.
 pub fn strokes_epoch() -> u64 {
@@ -229,11 +214,9 @@ fn start_stroke_load() {
                     log::debug!("nebbia stroke medians stay on the font skeleton");
                 }
             }
-            STROKES_TRIED.store(true, Ordering::Release);
         });
         if let Err(err) = spawned {
             log::error!("nebbia stroke loader did not start: {err}");
-            STROKES_TRIED.store(true, Ordering::Release);
         }
     });
 }
