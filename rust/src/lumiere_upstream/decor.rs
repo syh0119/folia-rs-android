@@ -239,6 +239,37 @@ impl Store {
     }
 }
 
+/// Fixed end-card geometry: no paragraph art, rain or foreground particles.
+pub(super) fn credits_mesh(aspect: f32, tuning: Tuning) -> (Vec<u8>, Vec<u8>, [u32; 2]) {
+    let mut lines = Vec::new();
+    let mut particles = Vec::new();
+    if tuning.line_art && !tuning.text_only {
+        let mut mesh = Mesh::new();
+        art::credits(aspect, &mut mesh);
+        art::write_lines(&mesh, 0.8, 1.0e8, 1.0, &mut lines);
+        for n in mesh.nodes {
+            push(&mut particles, [n.x, n.y, n.size, n.delay], [n.phase, 0.8, 1.0e8, 1.0], [0.0, NODE, 0.0, 0.0]);
+        }
+    }
+    let split = [0, (particles.len() / 12) as u32];
+    if !tuning.text_only {
+        let mut p = PROFILES[0];
+        p.mote_size = [0.004, 0.013];
+        fill_dust_profile(&mut particles, &p, aspect, program::hash_text(2_166_136_261, "lumiere:credits:motes"),
+            MOTE, (260.0 * tuning.mote_amount).round() as usize);
+    }
+    (pack(&lines), pack(&particles), split)
+}
+
+pub(super) fn credits_uniform(rise: f32) -> [u8; DECOR_BYTES] {
+    let mut out = [0_u8; DECOR_BYTES];
+    write4(&mut out, 0, [0.004, -0.01, 0.02, 9.0]);
+    write4(&mut out, 1, [0.5, 0.015, 1.3, rise]);
+    write4(&mut out, 5, [1.0, 0.0, 0.0, 0.0]);
+    for slot in 0..MAX_BURSTS { write4(&mut out, 6 + slot, [0.0, 0.0, -1.0, 0.0]); }
+    out
+}
+
 pub(super) fn uniform(program: &Program, time: f64, tuning: Tuning, mote_lift: f32, exit: f32) -> [u8; DECOR_BYTES] {
     let mut out = [0_u8; DECOR_BYTES];
     let lead = &PROFILES[unit_lead(program, time)];
@@ -592,7 +623,7 @@ fn write4(out: &mut [u8], index: usize, value: [f32; 4]) {
     }
 }
 
-fn clock_window(program: &Program, time: f64) -> Option<(f64, f64, bool)> {
+pub(super) fn clock_window(program: &Program, time: f64) -> Option<(f64, f64, bool)> {
     if program.seamless {
         let first = program.spans.first()?;
         let last = program.spans.last()?;

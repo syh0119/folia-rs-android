@@ -1,7 +1,4 @@
-#![allow(dead_code, unused_variables, unused_imports, clippy::all)]
-
-pub mod tuning_shim;
-
+mod analysis;
 mod aquarium;
 mod beats;
 mod cache;
@@ -14,16 +11,56 @@ mod palette;
 mod particles;
 mod place;
 mod scene;
+#[cfg(all(test, not(target_os = "android")))]
+mod reference_capture;
 mod snow;
 mod strokes;
 mod tuning;
 
-use std::cell::Cell;
-
 use crate::lumiere_upstream::compat::Size;
-use crate::lumiere_upstream::core::{Line, Lyrics, SmartBeat, Theme, Word};
-use crate::lyrics::{DemoSong, ParagraphMood};
-use tuning_shim::Values;
+use crate::lumiere_upstream::core::{Lyrics, SmartBeat, Theme};
+use crate::lyrics::LyricSong;
+use tuning::Values;
+#[cfg(any(target_os = "android", test))]
+pub(crate) use analysis::NebbiaAnalysis;
+
+/// All per-frame host inputs are borrowed, including any track-scoped analysis.
+pub(crate) struct NebbiaState<'a> {
+    pub theme: &'a Theme,
+    pub daylight: bool,
+    /// True only after the host has drawn its shared background into the target.
+    pub shared_background: bool,
+    pub paused: bool,
+    pub smart: SmartBeat<'a>,
+}
+
+impl<'a> NebbiaState<'a> {
+    #[cfg(test)]
+    pub(crate) fn unanalysed(theme: &'a Theme, heard: f64) -> Self {
+        Self { theme, daylight: false, shared_background: false, paused: false,
+               smart: SmartBeat { heard, rain_strength: 1.0, ..Default::default() } }
+    }
+}
+
+struct Weather {
+    floor: f32,
+    peak: f32,
+    energy: f32,
+}
+
+impl Default for Weather {
+    fn default() -> Self { Self { floor: 0.0, peak: 1.0, energy: 0.0 } }
+}
+
+impl Weather {
+    /// Heartbeat presents and paused seek redraws must not integrate wall time or PCM.
+    fn advance(&mut self, raw: f32, dt: f32, paused: bool) -> f32 {
+        if paused || !dt.is_finite() || dt <= 0.0 { return 0.0; }
+        let step = dt.min(0.1);
+        (self.energy, self.floor, self.peak) = vocal_energy(self.floor, self.peak, raw.clamp(0.0, 255.0), step);
+        step
+    }
+}
 
 pub fn vocal_energy(floor: f32, peak: f32, raw: f32, dt: f32) -> (f32, f32, f32) {
     let k = 1.0 - (-dt / 3.0).exp();
@@ -39,12 +76,9 @@ pub struct UpstreamNebbiaEngine {
     paint: place::Paint,
     voice: beats::VocalRain,
     motion: beats::Motion,
-    floor: f32,
-    peak: f32,
-    elapsed: f32,
+    weather: Weather,
     lyrics: Lyrics,
     lyrics_key: u64,
-    theme: Theme,
     tuning: Values,
 }
 
@@ -55,22 +89,22 @@ impl UpstreamNebbiaEngine {
             paint: place::Paint::default(),
             voice: beats::VocalRain::default(),
             motion: beats::Motion::default(),
-            floor: 0.0,
-            peak: 1.0,
-            elapsed: 0.0,
+            weather: Weather::default(),
             lyrics: Lyrics::default(),
             lyrics_key: 0,
-            theme: Theme::MIDNIGHT,
             tuning: Values::default(),
         }
     }
 
-    fn sync_song(&mut self, song: &DemoSong) {
+    fn sync_song(&mut self, song: &LyricSong) {
         let key = song.revision;
-        if key == self.lyrics_key && !self.lyrics.lines.is_empty() {
+        if key == self.lyrics_key {
             return;
         }
         self.lyrics_key = key;
+        self.weather = Weather::default();
+        self.motion = Default::default();
+        self.voice = Default::default();
 
         self.lyrics.clone_from(&song.source);
     }
@@ -84,23 +118,19 @@ impl UpstreamNebbiaEngine {
         target: &wgpu::TextureView,
         width: u32,
         height: u32,
-        song: &DemoSong,
+        song: &LyricSong,
         t: f32,
         dt: f32,
         vocal: f32,
         font_scale: f32,
+        state: NebbiaState<'_>,
     ) {
         if width == 0 || height == 0 {
             return;
         }
         self.sync_song(song);
 
-        let step_dt = dt.clamp(0.0, 0.1);
-        self.elapsed += step_dt;
-        let raw_vocal = vocal.clamp(0.0, 255.0);
-        let (energy, floor, peak) = vocal_energy(self.floor, self.peak, raw_vocal, step_dt.max(1.0 / 60.0));
-        self.floor = floor;
-        self.peak = peak;
+        let elapsed = self.weather.advance(vocal, dt, state.paused);
 
         let scale_factor = (width.min(height) as f32 / 540.0).clamp(1.0, 2.4);
         let logical_w = (width as f32 / scale_factor).max(1.0);
@@ -111,18 +141,18 @@ impl UpstreamNebbiaEngine {
             gpu::FrameIn {
                 render_scale: 1.0,
                 static_mode: false,
+                paused: state.paused,
                 lyrics: &self.lyrics,
                 time: f64::from(t),
                 size,
-                theme: &self.theme,
+                theme: state.theme,
                 font_scale,
                 tuning: &self.tuning,
-                energy,
-                elapsed: self.elapsed,
-                publish_blur: false,
-                see_through: false,
-                daylight: false,
-                smart: SmartBeat::default(),
+                energy: self.weather.energy,
+                elapsed,
+                see_through: state.shared_background,
+                daylight: state.daylight,
+                smart: state.smart,
                 voice: &mut self.voice,
                 motion: &mut self.motion,
             },
@@ -157,4 +187,20 @@ impl Rng {
 pub(crate) fn smooth(t: f64) -> f64 {
     let t = t.clamp(0.0, 1.0);
     t * t * (3.0 - 2.0 * t)
+}
+
+#[cfg(test)]
+mod weather_tests {
+    use super::*;
+    #[test]
+    fn paused_presents_freeze_weather_and_resume_uses_one_frame() {
+        let mut weather = Weather::default();
+        assert_eq!(weather.advance(160.0, 1.0 / 120.0, false), 1.0 / 120.0);
+        let held = (weather.energy, weather.floor, weather.peak);
+        for _ in 0..60 { assert_eq!(weather.advance(0., 0.5, true), 0.0); }
+        assert_eq!((weather.energy, weather.floor, weather.peak), held);
+        assert_eq!(weather.advance(24.0, 1.0 / 60.0, false), 1.0 / 60.0);
+        assert_ne!(weather.energy, held.0);
+        assert_eq!(weather.advance(24.0, 3.0, false), 0.1);
+    }
 }

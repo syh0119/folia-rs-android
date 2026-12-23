@@ -279,7 +279,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "folia_rs_demo"
+name = "folia_rs"
 version = "0.1.0"
 dependencies = [
  "android_logger",
@@ -293,12 +293,13 @@ dependencies = [
  "log",
  "ndk",
  "ndk-sys",
- "once_cell",
  "pollster",
  "raw-window-handle",
  "realfft",
  "rtrb",
  "serde_json",
+ "unicode-bidi",
+ "unicode-segmentation",
  "wgpu",
 ]
 

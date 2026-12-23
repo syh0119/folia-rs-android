@@ -281,15 +281,21 @@ impl Motion {
         mut input: crate::lumiere_upstream::core::SmartBeat<'_>,
         time: f64,
         size: [f32; 2],
-        values: &crate::nebbia_upstream::tuning_shim::Values,
+        values: &super::tuning::Values,
         palette: &super::palette::Palette,
+        paused: bool,
     ) -> BeatFrame {
         if input.beats.is_none() {
             input.aqua_strength = [0.0; 4];
         }
         let delta = self.previous.map_or(0.0, |previous| time - previous);
         let jumped = !(0.0..=0.5).contains(&delta);
-        let dt = if jumped { 0.0 } else { delta.min(0.1) };
+        let dt = if jumped || paused { 0.0 } else { delta.min(0.1) };
+        // A paused seek repaints the new lyric location without firing events it crossed.
+        if paused && delta != 0.0 {
+            self.beats_key = None;
+            self.drums_key = None;
+        }
         self.previous = Some(time);
         self.clock += dt;
         if jumped {
@@ -300,8 +306,7 @@ impl Motion {
                 self.jelly = Some(super::aquarium::LiveJellies::at(time));
             }
         }
-        let manifest = super::tuning::manifest();
-        let aquarium = values.choice(manifest, "behind") == "aquarium";
+        let aquarium = values.behind == "aquarium";
         if self.aquarium != aquarium {
             self.aquarium = aquarium;
             self.jelly = None;
@@ -320,7 +325,7 @@ impl Motion {
             self.springs = [[0.0; 2]; 4];
             self.velocity = [[0.0; 2]; 4];
         }
-        let bump = f64::from(values.number(manifest, "bump"));
+        let bump = f64::from(values.bump);
         let driven = input.drums.is_some() && !aquarium;
         let kick =
             if aquarium { 0.0 } else { self.drum_kick(input.drums, input.heard) * f64::from(input.bump_strength) };
@@ -356,7 +361,7 @@ impl Motion {
                 dt,
                 self.own,
                 self.jelly_pulse.value(0.07, 0.3),
-                [size[0] / size[1], values.number(manifest, "jellySize")],
+                [size[0] / size[1], values.jelly_size],
                 palette,
             ))
         } else {

@@ -1,4 +1,4 @@
-#![allow(dead_code, unused_variables, unused_imports, clippy::all)]
+#![allow(clippy::all)]
 
 pub mod compat;
 pub mod core;
@@ -12,6 +12,7 @@ mod beams;
 mod bloom;
 mod catalog;
 mod composite;
+mod credits;
 mod decor;
 mod field;
 mod gpu;
@@ -22,9 +23,9 @@ mod program;
 mod text;
 mod transitions;
 
-use crate::lyrics::{DemoSong, ParagraphMood};
+use crate::lyrics::LyricSong;
 use compat::{Scene, Size, Typography};
-use core::{AudioFrame, Line, Lyrics, Theme, Word};
+use core::{AudioFrame, Lyrics, Theme};
 use field::View;
 use glyphs::Batch;
 use tuning::Tuning;
@@ -52,6 +53,7 @@ pub struct UpstreamLumiereEngine {
     transitions: Vec<transitions::Transition>,
     audio: audio::Sampler,
     lyrics: Lyrics,
+    poster: Option<credits::Poster>,
     lyrics_key: u64,
     theme: Theme,
 }
@@ -67,12 +69,13 @@ impl UpstreamLumiereEngine {
             transitions: Vec::new(),
             audio: audio::Sampler::default(),
             lyrics: Lyrics::default(),
+            poster: None,
             lyrics_key: 0,
             theme: Theme::MIDNIGHT,
         }
     }
 
-    fn sync_song(&mut self, song: &DemoSong) {
+    fn sync_song(&mut self, song: &LyricSong) {
         let key = song.revision;
         if key == self.lyrics_key && !self.lyrics.lines.is_empty() {
             return;
@@ -80,20 +83,11 @@ impl UpstreamLumiereEngine {
         self.lyrics_key = key;
 
         self.lyrics.clone_from(&song.source);
-        let seed_str = format!(
-            "folia:{}:{}",
-            song.lines.len(),
-            song.lines.first().map(|l| l.full_text.as_str()).unwrap_or("")
-        );
-        let lyric_seed = program::song_seed(&self.lyrics);
-        self.seed = lyric_seed;
-        self.program = program::Program::compile(&self.lyrics, &seed_str, Tuning::DEFAULT.seamless);
-        // For live Fluid Cloud single/dual-line mode, disable opening IGNITION delay so lines appear immediately
-        if self.lyrics.lines.len() <= 2 {
-            for span in &mut self.program.spans {
-                span.opening = false;
-            }
-        }
+        self.seed = program::song_seed(&self.lyrics);
+        // The native contract carries no visualizer seed: use the original default, not fabricated song data.
+        self.program = program::Program::compile(&self.lyrics, "lumiere", Tuning::DEFAULT.seamless);
+        self.poster = None;
+        self.gpu.release_poster();
         self.frame.decor.invalidate();
         self.transitions = transitions::compile(&self.program);
         self.units = std::array::from_fn(|_| UnitCache::default());
@@ -108,10 +102,11 @@ impl UpstreamLumiereEngine {
         target: &wgpu::TextureView,
         width: u32,
         height: u32,
-        song: &DemoSong,
+        song: &LyricSong,
         t: f32,
         audio_frame: AudioFrame,
         has_custom_bg: bool,
+        options: crate::modes::MotionOptions,
     ) {
         self.sync_song(song);
 
@@ -123,28 +118,34 @@ impl UpstreamLumiereEngine {
 
         let tuning = Tuning::DEFAULT;
         let heard = self.audio.sample(audio::wall_ms(), &audio_frame);
-        let seed_str = format!(
-            "folia:{}:{}",
-            song.lines.len(),
-            song.lines.first().map(|l| l.full_text.as_str()).unwrap_or("")
-        );
         let time = f64::from(t);
+        self.theme = Theme::for_options(options);
+        let typography = Typography { serif: options.serif, bold: options.bold };
         let scene = Scene {
             lyrics: &self.lyrics,
             time,
-            seed: &seed_str,
             theme: &self.theme,
-            audio: audio_frame,
-            typography: Typography,
-            static_mode: false,
+            typography,
         };
 
         let frames = transitions::frames(&self.program, &self.transitions, time, true);
         let mut base_rgb = [0.005, 0.005, 0.008];
-        let mut built_layers: [Option<gpu::Layer>; 2] = [None, None];
+        let closing = credits::frame(time, self.program.lyric_end, &self.lyrics);
+        let mut built_layers: [Option<gpu::Layer>; 3] = [None, None, None];
+        if self.program.lyric_end.is_some_and(|end| time >= end - 4.0)
+            && credits::has_metadata(&self.lyrics)
+            && self.poster.as_ref().is_none_or(|p| !p.matches(size, typography)) {
+            self.gpu.prepare_poster(device);
+            self.poster = Some(credits::Poster::new(size, typography, &self.lyrics));
+        }
 
         for (slot_idx, layer_opt) in frames.into_iter().enumerate() {
-            let Some(layer) = layer_opt else { continue };
+            let Some(mut layer) = layer_opt else { continue };
+            if let Some(c) = &closing {
+                layer.alpha *= c.lyric_alpha;
+                layer.blur = layer.blur.max(c.lyric_blur);
+                if layer.alpha <= 0.002 { continue; }
+            }
             let (unit_program, frame_cache) = if self.program.seamless {
                 (&self.program, &mut self.frame)
             } else {
@@ -173,11 +174,16 @@ impl UpstreamLumiereEngine {
                 bytes: pass.bytes,
                 decor: pass.decor,
                 particles: frame_cache.decor.front(unit_program, &view, time, tuning),
-                slot: layer.index % 2,
             };
             built_layers[slot_idx] = Some(gpu::Layer { pass, front, frame: layer });
         }
 
+        if let (Some(close), Some(poster)) = (closing, &mut self.poster)
+            && close.poster_alpha > 0.002 {
+            let layer = poster.layer(close, &self.theme, tuning);
+            base_rgb = layer.pass.base;
+            built_layers[2] = Some(layer);
+        }
         self.gpu.render_layers(
             device,
             queue,

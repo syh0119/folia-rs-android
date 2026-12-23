@@ -12,7 +12,6 @@ use super::tuning::Tuning;
 pub const UNIFORM_BYTES: usize = 832;
 const HANDOFF: f64 = 0.9;
 const GLARE_MOVE: f64 = 1.6;
-const IGNITION: f32 = 3.2 * 0.45;
 
 pub struct View {
     pub beams: [Resolved; MAX_BEAMS],
@@ -68,7 +67,7 @@ pub fn prepare(
     let since = shot.map_or(0.0, |shot| time - shot.start);
     let handoff = if index > 0 { smooth(0.0, 1.0, (since / HANDOFF) as f32) } else { 1.0 };
     let glare_k = if index > 0 { ease_cubic((since / GLARE_MOVE) as f32) } else { 1.0 };
-    let enter = enter(program, time);
+    let (enter, ignite) = opening_light(program, time, tuning);
     let colors = palette::palette(theme, tuning.theme_color_mix);
     let bass = heard.bass.min(1.0) * tuning.audio_response;
     let drive = |weight: f32, local: f32| Drive {
@@ -116,7 +115,7 @@ pub fn prepare(
     let current_seed = light_seed(program, index);
     let previous_seed = if index > 0 { light_seed(program, index - 1) } else { 0 };
     let glare =
-        blend_glare(previous, current, glare_k, aspect, enter * tuning.light_intensity, previous_seed, current_seed);
+        blend_glare(previous, current, glare_k, aspect, enter * tuning.light_intensity * (1.0 + ignite), previous_seed, current_seed);
     View {
         beams,
         count: kept as u32,
@@ -142,6 +141,32 @@ pub fn prepare(
         handoff,
         enter,
         exit: 1.0,
+    }
+}
+
+/// The credits have their own overhead shafts and a stationary camera; do not inherit the final shot.
+pub(super) fn credits(size: Size, theme: &Theme, tuning: Tuning, elapsed: f32, rise: f32) -> View {
+    let palette = palette::palette(theme, tuning.theme_color_mix);
+    let aspect = size.width / size.height;
+    let drive = Drive { intensity: rise * tuning.light_intensity, bass: 0.0, color: palette.light, local: elapsed };
+    let mut beams = [Resolved::ZERO; MAX_BEAMS];
+    for (index, beam) in [
+        super::beams::Beam { spread: 0.1, width: 0.06, length: 0.9, intensity: 0.85, ..super::beams::shaft() },
+        super::beams::Beam { spread: 0.3, width: 0.1, length: 0.6, softness: 0.9,
+            intensity: 0.22, streaks: 0.85, streak_freq: 26.0, core: 0.3, ..super::beams::shaft() }
+    ].into_iter().enumerate() {
+        beams[index] = super::beams::resolve(beam, elapsed, aspect, drive);
+    }
+    let ignite = if elapsed >= 0.9 { 1.2 * (-(elapsed - 0.9) / 0.4).exp() } else { 0.0 };
+    View {
+        beams, count: 2, width: size.width, height: size.height, time: elapsed,
+        fog_density: 0.9 * tuning.fog_density, fog_tyndall: 0.12, fog_scale: 2.4, fog_warp: 0.9,
+        fog_drift: [0.008, -0.04], fog_ambient: 0.03, octaves: tuning.octaves(), color: palette.light,
+        glare: [0.5 * aspect, 0.0, 0.12, 0.8 * rise * tuning.light_intensity * (1.0 + ignite)],
+        glare_streak: 0.45, palette, base: base_color(theme, tuning.dark_field),
+        camera: Camera { x: size.width * 0.5, y: size.height * 0.5, pivot_x: size.width * 0.5,
+            pivot_y: size.height * 0.5, scale: 1.0, rotation: 0.0 },
+        profile: 0, previous: None, lead: 0, handoff: 1.0, enter: rise, exit: 1.0,
     }
 }
 
@@ -328,14 +353,15 @@ fn section_progress(program: &Program, time: f64) -> f32 {
     if !program.seamless || index.is_multiple_of(2) { eased } else { 1.0 - eased }
 }
 
-fn enter(program: &Program, time: f64) -> f32 {
-    let span = program.spans.get(program.paragraph(time));
-    let Some(span) = span else { return 1.0 };
-    if !span.opening {
-        return 1.0;
-    }
-    let local = (time - span.start) as f32;
-    smooth(0.0, 1.0, (local - IGNITION + 0.4) / 1.6)
+fn opening_light(program: &Program, time: f64, tuning: Tuning) -> (f32, f32) {
+    let Some((start, end, enabled)) = super::decor::clock_window(program, time) else { return (1.0, 0.0) };
+    let lead = &PROFILES[super::decor::unit_lead(program, time)];
+    let duration = (end - start) as f32;
+    if !enabled || duration < 2.0 || tuning.text_only || !lead.starfall { return (1.0, 0.0); }
+    let ignition = 0.45 * lead.star_opening.min((duration * 0.4).max(0.8));
+    let after = (time - start) as f32 - ignition;
+    let flash = if after >= 0.0 { 1.8 * (-after / 0.35).exp() } else { 0.0 };
+    (smooth(0.0, 1.0, (after + 0.4) / 1.6), flash)
 }
 
 fn ease_cubic(value: f32) -> f32 {
@@ -362,4 +388,30 @@ fn module_source(view: &View) -> (&super::profiles::Profile, f32) {
 fn light_seed(program: &Program, index: usize) -> u32 {
     let Some(shot) = program.shots.get(index) else { return 0 };
     super::program::shot_stream(program, index, PROFILES[shot.profile].kind, b":light")
+}
+
+#[cfg(test)]
+mod opening_tests {
+    use super::*;
+    use crate::lumiere_upstream::program::{Shot, Span};
+
+    fn unit(duration: f64, opening: bool, starfall: bool) -> Program {
+        let profile = PROFILES.iter().position(|p| p.starfall == starfall).unwrap();
+        Program { shots: vec![Shot { profile, start: 0.0, end: duration, lines: [0,0], line_count: 1,
+                    bridge: false, paragraph: 0, local: 0 }],
+            spans: vec![Span { start: 0.0, end: duration, lyric_end: duration, opening, lines: [0,1] }],
+            ..Program::default() }
+    }
+
+    #[test]
+    fn opening_uses_profile_duration_and_unit_not_song_line_count() {
+        for p in [unit(1.99,true,true),unit(4.0,false,true),unit(4.0,true,false)] {
+            assert_eq!(opening_light(&p,0.0,Tuning::DEFAULT),(1.0,0.0));
+        }
+        let p = unit(3.0,true,true);
+        assert_eq!(opening_light(&p,0.0,Tuning::DEFAULT),(0.0,0.0));
+        let (enter,flash) = opening_light(&p,0.55,Tuning::DEFAULT);
+        assert!(enter > 0.0 && enter < 1.0 && flash > 1.6);
+        assert_eq!(opening_light(&p,0.0,Tuning { text_only:true,..Tuning::DEFAULT }),(1.0,0.0));
+    }
 }

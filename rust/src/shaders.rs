@@ -1,6 +1,7 @@
 pub const QUAD_WGSL: &str = r#"
 struct QuadUniforms {
     screen_size: vec4<f32>, // width, height, 1/width, 1/height
+    clip_rect: vec4<f32>,   // min_y, max_y, top_fade_px, bottom_fade_px
 };
 
 @group(0) @binding(0)
@@ -26,6 +27,8 @@ struct VsOut {
     @location(3) half_size: vec2<f32>,
     @location(4) color: vec4<f32>,
     @location(5) params: vec4<f32>,
+    @location(6) screen_pos: vec2<f32>,
+    @location(7) uv01: vec2<f32>,
 };
 
 @vertex
@@ -42,7 +45,10 @@ fn vs_main(
         vec2<f32>(-1.0,  1.0)
     );
     let c_pt = corners[vid];
-    let p_local = c_pt * inst.half_size;
+    var p_local = c_pt * inst.half_size;
+    if (i32(inst.params.y + 0.5) == 0 && inst.params.z != 0.0) {
+        p_local.x -= p_local.y * inst.params.z;
+    }
     let c = cos(inst.params.x);
     let s = sin(inst.params.x);
     let rotated = vec2<f32>(p_local.x * c - p_local.y * s, p_local.x * s + p_local.y * c);
@@ -62,13 +68,46 @@ fn vs_main(
     out.half_size = inst.half_size;
     out.color = inst.color;
     out.params = inst.params;
+    out.screen_pos = screen_pos;
+    out.uv01 = uv01;
     return out;
+}
+
+fn erfc_edge(d: f32) -> f32 {
+    let x = abs(d * 0.70710678);
+    let t = 1.0 / (1.0 + 0.3275911 * x);
+    let poly = t * (0.2548296 + t * (-0.2844967 + t * (1.421414 + t * (-1.453152 + t * 1.061405))));
+    let erfc = poly * exp(-x * x);
+    return select(1.0 - erfc * 0.5, erfc * 0.5, d >= 0.0);
+}
+
+fn chorus_radial_alpha(r: f32) -> f32 {
+    if (r >= 1.0) { return 0.0; }
+    if (r <= 0.15) { return mix(0.14, 0.12, r / 0.15); }
+    if (r <= 0.35) { return mix(0.12, 0.085, (r - 0.15) / 0.20); }
+    if (r <= 0.55) { return mix(0.085, 0.05, (r - 0.35) / 0.20); }
+    if (r <= 0.72) { return mix(0.05, 0.022, (r - 0.55) / 0.17); }
+    if (r <= 0.87) { return mix(0.022, 0.007, (r - 0.72) / 0.15); }
+    return mix(0.007, 0.0, (r - 0.87) / 0.13);
 }
 
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let kind = i32(in.params.y + 0.5);
     var alpha = in.color.a;
+
+    if (u.clip_rect.y < 5.0e5) {
+        let sy = in.screen_pos.y;
+        if (sy <= u.clip_rect.x || sy >= u.clip_rect.y) {
+            discard;
+        }
+        if (u.clip_rect.z > 0.0) {
+            alpha *= clamp((sy - u.clip_rect.x) / u.clip_rect.z, 0.0, 1.0);
+        }
+        if (u.clip_rect.w > 0.0) {
+            alpha *= clamp((u.clip_rect.y - sy) / u.clip_rect.w, 0.0, 1.0);
+        }
+    }
 
     if (kind == 0) {
         let cov = textureSampleLevel(glyph_tex, glyph_samp, in.uv, 0.0).r;
@@ -122,6 +161,56 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         let dx = max(abs(in.local.x) - max(in.half_size.x - r, 0.0), 0.0);
         let d = length(vec2<f32>(dx, in.local.y)) - r * 0.72;
         alpha *= 1.0 - smoothstep(-0.65, 0.65, d);
+    } else if (kind == 6) {
+        // Exact CSS radial-gradient(ellipse farthest-corner at center, transparent 0%, #000 100%)
+        let p = in.local / max(in.half_size, vec2<f32>(1.0));
+        let t = clamp(length(p) * 0.70710678, 0.0, 1.0);
+        alpha *= t;
+    } else if (kind == 7) {
+        // Linear-gradient 90deg: transparent 0%, solid 20%..80%, transparent 100% (Claddagh axis)
+        let grad_x = clamp(in.uv.x / 0.2, 0.0, 1.0) * clamp((1.0 - in.uv.x) / 0.2, 0.0, 1.0);
+        let edge_y = 1.0 - smoothstep(-0.7, 0.7, abs(in.local.y) - in.half_size.y);
+        alpha *= grad_x * edge_y;
+    } else if (kind == 8) {
+        // MonetWordSweep: glyph coverage multiplied by horizontal soft-front gradient in glyph-local x
+        let cov = textureSampleLevel(glyph_tex, glyph_samp, in.uv, 0.0).r;
+        let solid = in.params.z;
+        let front = in.params.w;
+        let x = in.uv01.x;
+        var sweep_m = 0.0;
+        if (x <= solid) {
+            sweep_m = 1.0;
+        } else if (x < front) {
+            let feather = mix(solid, front, 0.45);
+            if (x <= feather) {
+                sweep_m = mix(1.0, 0.92, clamp((x - solid) / max(feather - solid, 1e-4), 0.0, 1.0));
+            } else {
+                sweep_m = mix(0.92, 0.0, clamp((x - feather) / max(front - feather, 1e-4), 0.0, 1.0));
+            }
+        }
+        alpha *= cov * sweep_m;
+    } else if (kind == 9) {
+        // Linear-gradient rounded rect: uv_rect = [start_mul, end_mul, radius_px, horizontal_flag]
+        let radius = in.uv_rect.z;
+        let q = abs(in.local) - (in.half_size - vec2<f32>(radius));
+        let d = length(max(q, vec2<f32>(0.0))) + min(max(q.x, q.y), 0.0) - radius;
+        let edge = 1.0 - smoothstep(-0.7, 0.8, d);
+        let t = select(in.uv01.y, in.uv01.x, in.uv_rect.w >= 0.5);
+        alpha *= edge * mix(in.uv_rect.x, in.uv_rect.y, clamp(t, 0.0, 1.0));
+    } else if (kind == 10) {
+        if (in.uv_rect.w >= 0.5) {
+            // Monet chorus radial ellipse glow with exact 7-stop falloff
+            let p = in.local / max(in.half_size, vec2<f32>(1.0));
+            alpha *= chorus_radial_alpha(length(p));
+        } else {
+            // Analytical Gaussian box-shadow: uv_rect = [corner_radius, sigma, pad_reach, 0.0]
+            let radius = in.uv_rect.x;
+            let sigma = max(in.uv_rect.y, 0.5);
+            let box_half = max(in.half_size - vec2<f32>(in.uv_rect.z), vec2<f32>(1.0));
+            let q = abs(in.local) - (box_half - vec2<f32>(radius));
+            let d = length(max(q, vec2<f32>(0.0))) + min(max(q.x, q.y), 0.0) - radius;
+            alpha *= erfc_edge(d / sigma);
+        }
     }
 
     if (alpha <= 0.001) {

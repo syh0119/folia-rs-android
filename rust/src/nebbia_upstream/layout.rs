@@ -5,10 +5,8 @@ use std::sync::{Arc, Mutex};
 
 use crate::lumiere_upstream::core::{Line, Lyrics};
 
-use crate::nebbia_upstream::tuning_shim::{Manifest, Values};
-
 use super::Rng;
-use super::tuning::manifest;
+use super::tuning::Values;
 
 const FLOW: f32 = 0.3;
 const STACK: f32 = 0.32;
@@ -158,7 +156,7 @@ struct Candidate {
 
 /// Places every line. The same lyrics, size and tuning always return the same picture.
 pub fn song(lyrics: &Lyrics, width: f32, height: f32, font_scale: f32, tuning: &Values) -> Arc<Song> {
-    let key = key_of(lyrics, width, height, font_scale, tuning);
+    let key = key_of(lyrics, width, height, font_scale);
     let mut slot = cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     if let Some((held, song)) = slot.as_ref()
         && *held == key
@@ -175,7 +173,7 @@ fn cache() -> &'static Mutex<Option<(u64, Arc<Song>)>> {
     &CACHE
 }
 
-fn key_of(lyrics: &Lyrics, width: f32, height: f32, font_scale: f32, tuning: &Values) -> u64 {
+fn key_of(lyrics: &Lyrics, width: f32, height: f32, font_scale: f32) -> u64 {
     let mut hash = 0xcbf2_9ce4_8422_2325_u64;
     let mix = |hash: &mut u64, value: u64| {
         *hash = hash.wrapping_mul(0x0000_0100_0000_01b3).wrapping_add(value);
@@ -183,7 +181,7 @@ fn key_of(lyrics: &Lyrics, width: f32, height: f32, font_scale: f32, tuning: &Va
     mix(&mut hash, width.to_bits().into());
     mix(&mut hash, height.to_bits().into());
     mix(&mut hash, font_scale.to_bits().into());
-    mix(&mut hash, tuning.fingerprint());
+    mix(&mut hash, 0); // Android uses the fixed upstream default tuning fingerprint.
     mix(&mut hash, super::ink::strokes_epoch());
     for line in &lyrics.lines {
         mix(&mut hash, line.start.to_bits());
@@ -201,11 +199,10 @@ fn key_of(lyrics: &Lyrics, width: f32, height: f32, font_scale: f32, tuning: &Va
 }
 
 fn build(lyrics: &Lyrics, width: f32, height: f32, font_scale: f32, tuning: &Values) -> Song {
-    let list = manifest();
-    let sources = sources(lyrics, tuning, list);
-    let layouts = members(tuning, list, "layouts");
-    let jitter = tuning.number(list, "jitter");
-    let fades = members(tuning, list, "fade");
+    let sources = sources(lyrics, tuning);
+    let layouts = members(tuning.layouts);
+    let jitter = tuning.jitter;
+    let fades = members(tuning.fade);
     let seed = song_seed(lyrics);
     let spans: Vec<Span> = sources
         .iter()
@@ -219,8 +216,8 @@ fn build(lyrics: &Lyrics, width: f32, height: f32, font_scale: f32, tuning: &Val
         })
         .collect();
     let timing = Timing {
-        hold: f64::from(tuning.number(list, "hold")),
-        refog: f64::from(tuning.number(list, "refog")).max(0.5),
+        hold: f64::from(tuning.hold),
+        refog: f64::from(tuning.refog).max(0.5),
         credits_at: spans.iter().find(|span| span.credits).map_or(f64::INFINITY, |span| span.start),
     };
     let mut placed_busy: Vec<(Box, f64, f64, f64)> = Vec::new();
@@ -1018,7 +1015,7 @@ fn complex_scale(ch: char, scale: f32) -> f32 {
 /// The title is written this long after the last line ends (the original `CREDITS_DELAY`).
 const CREDITS_DELAY: f64 = 2.5;
 
-fn sources(lyrics: &Lyrics, tuning: &Values, list: Manifest) -> Vec<Source> {
+fn sources(lyrics: &Lyrics, tuning: &Values) -> Vec<Source> {
     let mut out: Vec<Source> = lyrics
         .lines
         .iter()
@@ -1028,12 +1025,12 @@ fn sources(lyrics: &Lyrics, tuning: &Values, list: Manifest) -> Vec<Source> {
                 line,
                 lyrics.lines.get(i + 1).map_or(f64::INFINITY, |next| next.start),
                 false,
-                tuning.number(list, "doodle"),
+                tuning.doodle,
             )
         })
         .collect();
     let title = lyrics.title.as_deref().map(str::trim).filter(|text| !text.is_empty());
-    if !tuning.flag(list, "credits") || out.is_empty() {
+    if !tuning.credits || out.is_empty() {
         return out;
     }
     let Some(title) = title else { return out };
@@ -1107,17 +1104,9 @@ fn credit_line(text: &str, at: f64) -> Source {
     source_line(&Line { words, start: at, end, text: text.to_owned(), ..Line::default() }, f64::INFINITY, true, 0.0)
 }
 
-fn members(tuning: &Values, list: Manifest, key: &str) -> Vec<String> {
-    let options: Vec<&str> = list
-        .items()
-        .filter_map(|item| match item {
-            crate::nebbia_upstream::tuning_shim::Item::Member { key: item_key, option, .. } if item_key == key => Some(option),
-            _ => None,
-        })
-        .collect();
-    let on: Vec<String> =
-        options.iter().copied().filter(|option| tuning.member(list, key, option)).map(str::to_owned).collect();
-    if on.is_empty() { options.into_iter().map(str::to_owned).collect() } else { on }
+fn members(options: &[(&str, bool)]) -> Vec<String> {
+    let all = !options.iter().any(|&(_, enabled)| enabled);
+    options.iter().filter_map(|&(name, enabled)| (all || enabled).then(|| name.to_owned())).collect()
 }
 
 fn idx_all(n: usize) -> Vec<usize> {

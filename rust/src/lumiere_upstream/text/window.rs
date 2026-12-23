@@ -23,7 +23,6 @@ use super::wrap::{self, Band, Flow, FlowGlyph};
 use super::{Light, ZERO, camera_axes, mul, rotate, through};
 
 pub const MAX_WORD_SCALE: f32 = 1.5;
-const LETTER_SPACING: f32 = 0.04;
 const LEAD: f64 = 1.2;
 const SLIDE: f64 = 1.5;
 const MAX_LAG: f64 = 0.6;
@@ -61,6 +60,8 @@ pub struct Decay {
 
 /// What the window is laid out for: one scene unit at one size.
 pub struct Setup {
+    pub spacing: f32,
+    pub drift: f32,
     pub font: crate::lumiere_upstream::compat::Font,
     pub keywords: Vec<crate::lumiere_upstream::core::WordColor>,
     pub width: f32,
@@ -288,29 +289,6 @@ impl Window {
         self.prebuild(high, lines);
     }
 
-    /// Each visible glyph as text for a canvas: grapheme, stage center, rotation, font size and color.
-    pub fn each_glyph(
-        &mut self,
-        lines: &[Line],
-        time: f64,
-        light: &Light<'_>,
-        mut visit: impl FnMut(&str, [f32; 2], f32, f32, [f32; 4]),
-    ) {
-        let Some((low, high, current)) = self.prepare_frame(lines, time) else { return };
-        for (index, line) in lines.iter().enumerate().take(high + 1).skip(low) {
-            let Some(view) = &self.views[index] else { continue };
-            let transform = self.transforms[index];
-            for (number, grapheme) in view.line.graphemes.iter().enumerate() {
-                if view.glyphs[number].blank || transform.alpha * light.intensity <= 0.003 {
-                    continue;
-                }
-                let look = self.look(index, view, number, &transform, (current, time), light);
-                let text = &line.text[grapheme.text.clone()];
-                visit(text, look.world, look.rotation, look.font_px, look.color);
-            }
-        }
-    }
-
     /// Where grapheme `glyph` of line `index` is at `time` (stage pixels, decay included), and its font size.
     pub fn glyph_anchor(&mut self, lines: &[Line], index: usize, glyph: usize, time: f64) -> Option<[f32; 3]> {
         self.ensure(index, lines)?;
@@ -531,8 +509,6 @@ impl Window {
         let scale = transform.scale * local.scale / MAX_WORD_SCALE;
         Look {
             world,
-            rotation,
-            font_px,
             axes: mul(rotate(rotation), [scale, 0.0, 0.0, scale]),
             color: [tint[0], tint[1], tint[2], alpha],
             halo,
@@ -794,8 +770,8 @@ impl Window {
         let drift_y = lerp(away_drift(vy * age + orbit_y, away_y), held_drift(vx, vy, age, 1) + orbit_y, held);
         let settled_orient = latest.map_or(initial.orient, |(_, after, ..)| after.orient);
         Transform {
-            x: (x + drift_x) * height,
-            y: (y + drift_y) * height,
+            x: (x + drift_x * self.setup.drift) * height,
+            y: (y + drift_y * self.setup.drift) * height,
             scale: fitted * (1.0 + 0.025 * (t * 0.43 + m).sin()),
             rotation: rotation + 0.03 * (t * 0.23 + m * 0.7).sin(),
             alpha: alpha.clamp(0.0, 1.0),
@@ -959,7 +935,7 @@ impl Window {
     fn build_line(&self, index: usize, line: &Line) -> LineView {
         let hero = self.setup.hero_px;
         let meta = &self.metas[index];
-        let glyph_line = glyph_line::build(&line.text, hero * MAX_WORD_SCALE, LETTER_SPACING, self.setup.font);
+        let glyph_line = glyph_line::build(&line.text, hero * MAX_WORD_SCALE, self.setup.spacing, self.setup.font);
         let words = crate::lumiere_upstream::lyrics_util::word_spans(&line.text);
         let word_seed = format!("{}:{}:{}", self.setup.seed, index, line.text);
         let word_text = |word: &crate::lumiere_upstream::lyrics_util::WordSpan| {
@@ -988,7 +964,7 @@ impl Window {
             })
             .collect();
         let limits = [self.max_width_of(Type::Horizontal), self.column_cap];
-        let flow = wrap::flow_line(&flow_glyphs, &words, hero, LETTER_SPACING, limits, self.setup.font);
+        let flow = wrap::flow_line(&flow_glyphs, &words, hero, self.setup.spacing, limits, self.setup.font);
         let seed = hash_text(FNV, &format!("{}:window", self.setup.seed));
         let mut rng = Rng(seed.wrapping_add(meta.random_offset.wrapping_mul(0x6d2b_79f5)));
         let keywords = crate::lumiere_upstream::core::word_color_ranges(&line.text, &self.setup.keywords);
@@ -1028,8 +1004,6 @@ impl Window {
 
 struct Look {
     world: [f32; 2],
-    rotation: f32,
-    font_px: f32,
     axes: [f32; 4],
     color: [f32; 4],
     halo: Sprite,

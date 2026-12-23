@@ -1,6 +1,5 @@
-// Core data types ported verbatim from Techuouo520/Folia-rust `folia-core`.
+// Rendering types adapted from Techuouo520/Folia-rust folia-core.
 
-use std::borrow::Cow;
 use std::ops::Range;
 
 #[derive(Clone, Debug, Default)]
@@ -16,7 +15,6 @@ pub struct VocalEnvelope {
 pub struct BeatEvent {
     pub time: f64,
     pub downbeat: bool,
-    pub strength: f32,
     pub rhythmic: Option<bool>,
     pub impact: Option<f32>,
 }
@@ -39,14 +37,7 @@ pub struct SmartBeat<'a> {
     pub aqua_strength: [f32; 4],
 }
 
-
-pub use folia_core::AudioFrame;
-pub use folia_core::{BackgroundVocal, ChorusRange, INTERLUDE_TEXT, Line, Lyrics, SubtitleContentMode, Word};
-
-// --- theme.rs ---
-// Colour themes of the interface and lyrics, with the original app's two built-in presets.
-
-
+pub use folia_core::{AudioFrame, Line, Lyrics, Word};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Rgb {
@@ -59,15 +50,10 @@ impl Rgb {
     pub const fn hex(value: u32) -> Rgb {
         Rgb { r: (value >> 16) as u8, g: (value >> 8) as u8, b: value as u8 }
     }
-
-    /// Linear mix towards `other`; `t` is clamped to `0.0..=1.0`.
-    pub fn mix(self, other: Rgb, t: f32) -> Rgb {
-        let t = t.clamp(0.0, 1.0);
-        let lerp = |a: u8, b: u8| (f32::from(a) + (f32::from(b) - f32::from(a)) * t).round() as u8;
-        Rgb { r: lerp(self.r, other.r), g: lerp(self.g, other.g), b: lerp(self.b, other.b) }
-    }
 }
 
+// The native host currently selects Normal; preserve upstream intensity curves.
+#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub enum AnimationIntensity {
     Calm,
@@ -78,34 +64,28 @@ pub enum AnimationIntensity {
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Theme {
-    pub name: Cow<'static, str>,
     pub background: Rgb,
     pub primary: Rgb,
     pub accent: Rgb,
     pub secondary: Rgb,
     pub intensity: AnimationIntensity,
-        pub word_colors: Vec<WordColor>,
-        pub lyrics_icons: Vec<String>,
-        pub description: Option<String>,
+    pub word_colors: Vec<WordColor>,
+    pub lyrics_icons: Vec<String>,
 }
 
 impl Theme {
-    /// "Midnight Default" (午夜墨染), the original dark preset.
-    pub const MIDNIGHT: Theme = Theme {
-        name: Cow::Borrowed("Midnight Default"),
-        background: Rgb::hex(0x09090b),
-        primary: Rgb::hex(0xf4f4f5),
-        accent: Rgb::hex(0xf4f4f5),
-        secondary: Rgb::hex(0x71717a),
-        intensity: AnimationIntensity::Normal,
-        word_colors: Vec::new(),
-        lyrics_icons: Vec::new(),
-        description: None,
-    };
+    // Native options carry the preset and intensity, not arbitrary user palettes.
+    pub fn for_options(options: crate::modes::MotionOptions) -> Self {
+        let mut theme = if options.daylight { Self::DAYLIGHT } else { Self::MIDNIGHT };
+        theme.intensity = match options.intensity {
+            0 => AnimationIntensity::Calm,
+            2 => AnimationIntensity::Chaotic,
+            _ => AnimationIntensity::Normal,
+        };
+        theme
+    }
 
-    /// "Daylight Default" (日光素白), the original light preset.
     pub const DAYLIGHT: Theme = Theme {
-        name: Cow::Borrowed("Daylight Default"),
         background: Rgb::hex(0xf5f5f4),
         primary: Rgb::hex(0x1c1917),
         accent: Rgb::hex(0xea580c),
@@ -113,15 +93,21 @@ impl Theme {
         intensity: AnimationIntensity::Normal,
         word_colors: Vec::new(),
         lyrics_icons: Vec::new(),
-        description: None,
+    };
+
+    /// "Midnight Default" (午夜墨染), the original dark preset.
+    pub const MIDNIGHT: Theme = Theme {
+        background: Rgb::hex(0x09090b),
+        primary: Rgb::hex(0xf4f4f5),
+        accent: Rgb::hex(0xf4f4f5),
+        secondary: Rgb::hex(0x71717a),
+        intensity: AnimationIntensity::Normal,
+        word_colors: Vec::new(),
+        lyrics_icons: Vec::new(),
     };
 }
 
-
-// --- word_color.rs ---
 // Phrase and whole-ASCII-word colour ranges, matching the visualizers' shared wordColoring rules.
-
-
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct WordColor {
     pub word: String,

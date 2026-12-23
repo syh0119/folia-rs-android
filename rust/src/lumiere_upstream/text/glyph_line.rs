@@ -6,7 +6,7 @@ use crate::lumiere_upstream::glyphs::{ShapedGlyph, shape};
 use crate::lumiere_upstream::compat::Font;
 
 /// The lyric font: the theme stack at weight 500 (`resolveThemeFontWeight(theme, 500)`).
-pub const LYRIC_FONT: Font = Font { weight: crate::lumiere_upstream::compat::font::Weight::Medium, ..Font::DEFAULT };
+pub const LYRIC_FONT: Font = Font { weight: cosmic_text::Weight::MEDIUM, ..Font::DEFAULT };
 
 pub struct Grapheme {
     /// Byte range in the line text.

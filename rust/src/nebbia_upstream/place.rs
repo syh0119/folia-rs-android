@@ -593,34 +593,3 @@ fn write_lobe(drive: &mut Drive, n: usize, lobe: [f32; 4], shape: f32, dense: f3
     pair[at] = shape;
     pair[at + 1] = dense;
 }
-
-/// One character for the shelf thumbnails, which have no street shader. `x`/`y` are from the stage centre.
-pub struct Glyph {
-    pub text: String,
-    pub x: f32,
-    pub y: f32,
-    pub size: f32,
-    pub rotation: f32,
-    pub alpha: f32,
-}
-
-pub fn glyphs(scene: &Scene, time: f64, width: f32, height: f32, refog: f64) -> Vec<Glyph> {
-    let mut out = Vec::new();
-    for line in scene.lines.iter().filter(|line| time >= line.t - 0.5) {
-        let clarity = (1.0 - smooth((time - line.fog_at) / refog)) as f32 * line.yield_factor(time);
-        if clarity <= 0.01 {
-            continue;
-        }
-        for c in line.chars.iter().filter(|c| c.start() <= time) {
-            out.push(Glyph {
-                text: c.ch.to_string(),
-                x: c.x - width / 2.0,
-                y: c.y - height / 2.0,
-                size: c.s,
-                rotation: c.rot,
-                alpha: 0.92 * clarity,
-            });
-        }
-    }
-    out
-}

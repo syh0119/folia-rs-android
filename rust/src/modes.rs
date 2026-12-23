@@ -1,4 +1,4 @@
-//! Stable JNI ids for verified 1:1 upstream lyric visualizers only.
+//! Stable JNI ids for the native lyric visualizers.
 //! Player selection resolves by serialized FoliaLyricStyle wire name; any style
 //! not listed here returns None (-1 over JNI) and falls back to WebView.
 macro_rules! modes {
@@ -24,18 +24,46 @@ modes! {
     Lumiere = 1 => "lumiere",
     Classic = 2 => "classic",
     Nebbia = 3 => "nebbia",
+    Still = 4 => "still",
+    Partita = 5 => "partita",
+    Tilt = 6 => "tilt",
+    Cadenza = 7 => "cadenza",
+    Claddagh = 8 => "claddagh",
+    Monet = 9 => "monet",
+    Tempera = 10 => "tempera",
+    Hanabi = 11 => "hanabi",
+    Machi = 12 => "machi",
+    Metaphor = 13 => "metaphor",
+    Cappella = 14 => "cappella",
 }
 
-#[derive(Clone, Copy, Debug)]
+impl VisualMode {
+    pub fn uses_migrated_fonts(self) -> bool {
+        !matches!(self, Self::Sonnet | Self::Lumiere | Self::Classic | Self::Nebbia)
+    }
+}
+
+/// The Android host sends this exact opaque pixel while fetching artwork.
+/// Straight and premultiplied RGBA coincide at alpha 255.
+pub(crate) fn is_host_cover_placeholder(rgba: &[u8], width: u32, height: u32) -> bool {
+    width == 1 && height == 1 && rgba == [31, 29, 46, 255]
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MotionOptions {
     pub intensity: i32,
     pub font_scale: f32,
     pub motion: f32,
     pub ca: f32,
     pub decor: f32,
+    // Preserve all host controls, even for styles using their own art direction.
+    #[allow(dead_code)]
     pub translation: bool,
+    #[allow(dead_code)]
     pub daylight: bool,
+    #[allow(dead_code)]
     pub serif: bool,
+    #[allow(dead_code)]
     pub bold: bool,
 }
 

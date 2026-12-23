@@ -24,12 +24,6 @@ struct GpuTex {
     view: wgpu::TextureView,
 }
 
-impl Drop for GpuTex {
-    fn drop(&mut self) {
-        crate::lumiere_upstream::compat::release_source(&self.view);
-    }
-}
-
 impl GpuTex {
     fn size(&self) -> (u32, u32) {
         (self.texture.width(), self.texture.height())
@@ -165,19 +159,6 @@ impl Filter {
             queue.write_buffer(&up.uniform, 0, &pack(up.texel, preset.spread, 0.0, 0.0));
         }
         queue.write_buffer(&self.combine_uniform, 0, &pack([0.0, 0.0], preset.strength, 0.0, 0.0));
-    }
-
-    /// Drops the scene and pyramid textures; the next `sync` builds them again.
-    pub fn release(&mut self) {
-        self.size = (0, 0);
-        self.scene = None;
-        self.scene_bind = None;
-        self.downs.clear();
-        self.ups.clear();
-        self.combine_up = None;
-        self.combine_down = None;
-        self.passthrough = None;
-        self.preset = None;
     }
 
     /// Runs the pyramid and writes the combined picture into `target` at the given pixel rect.

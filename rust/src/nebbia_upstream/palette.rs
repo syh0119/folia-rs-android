@@ -10,7 +10,7 @@ pub struct Palette {
     pub lc: [f32; 3],
 }
 
-pub fn palette(theme: &Theme) -> Palette {
+pub fn palette(theme: &Theme, daylight_street: bool) -> Palette {
     let accent = rgb(theme.accent);
     let bg = rgb(theme.background);
     let [ah, as_, al] = to_hsl(accent);
@@ -18,8 +18,9 @@ pub fn palette(theme: &Theme) -> Palette {
     let lc = from_hsl([(ah + 0.9) % 1.0, as_, al]);
     let sky_mix = [bg[0] * 0.7 + accent[0] * 0.3, bg[1] * 0.7 + accent[1] * 0.3, bg[2] * 0.7 + accent[2] * 0.3];
     Palette {
-        sky0: as_sky(bg, 0.05),
-        sky1: as_sky(sky_mix, 0.14),
+        // nebbiaPalette.ts: daylight rain is a neutral overcast sky, independent of accent.
+        sky0: if daylight_street { [0.30, 0.33, 0.37] } else { as_sky(bg, 0.05) },
+        sky1: if daylight_street { [0.54, 0.56, 0.59] } else { as_sky(sky_mix, 0.14) },
         la: as_light(accent),
         lb: as_light(lb),
         lc: as_light(lc),
@@ -64,4 +65,19 @@ fn as_light(color: [f32; 3]) -> [f32; 3] {
 fn as_sky(color: [f32; 3], lightness: f32) -> [f32; 3] {
     let [h, s, _] = to_hsl(color);
     from_hsl([h, 0.55_f32.min(s), lightness])
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn daylight_rain_has_a_neutral_sky_without_recolouring_the_night() {
+        let day = palette(&Theme::MIDNIGHT, true);
+        let night = palette(&Theme::MIDNIGHT, false);
+        assert_eq!(day.sky0, [0.30, 0.33, 0.37]);
+        assert_eq!(day.sky1, [0.54, 0.56, 0.59]);
+        assert!(night.sky1[0] < day.sky0[0]);
+        assert_eq!(day.la, night.la);
+    }
 }

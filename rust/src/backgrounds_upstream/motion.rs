@@ -103,7 +103,7 @@ impl Motion {
         self.dither_time.set(self.dither_time.get() + dt * dither_speed);
     }
 
-    fn snapshot(&self) -> Driven {
+    pub(super) fn snapshot(&self) -> Driven {
         Driven {
             mesh_time: self.mesh_time.get(),
             dither_time: self.dither_time.get(),

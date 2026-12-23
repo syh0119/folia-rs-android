@@ -87,8 +87,9 @@ pub fn support_normal_offset(is_support: bool, vertical_dir: bool, rot: f32, fon
 /// Deterministic FNV-1a 32-bit hash matching Folia's `hashString` (`l` / `r` / `o`).
 pub fn hash_str(s: &str) -> u32 {
     let mut h: u32 = 2166136261;
-    for b in s.as_bytes() {
-        h ^= u32::from(*b);
+    // JS charCodeAt indexes UTF-16 code units, including both surrogates for non-BMP text.
+    for unit in s.encode_utf16() {
+        h ^= u32::from(unit);
         h = h.wrapping_mul(16777619);
     }
     h

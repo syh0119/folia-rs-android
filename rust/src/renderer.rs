@@ -1,3 +1,4 @@
+use crate::translation_overlay::TranslationLayer;
 use std::time::Instant;
 
 use ndk::native_window::NativeWindow;
@@ -7,17 +8,27 @@ use raw_window_handle::{
 };
 
 use crate::backgrounds_upstream::{BgMode, UpstreamBackgroundsEngine};
+use crate::cadenza_upstream::CadenzaCache;
+use crate::cappella_upstream::UpstreamCappellaEngine;
+use crate::claddagh_upstream::CladdaghCache;
 use crate::fonts::{GlyphAtlas, ATLAS_SIZE};
-use crate::layout_extra::build_classic_frame;
-use crate::lumiere_upstream::core::AudioFrame;
+use crate::classic::build_classic_frame;
 use crate::lumiere_upstream::UpstreamLumiereEngine;
-use crate::lyrics::{
-    build_demo_song, build_live_line_song, build_song_from_lrc, sample_audio_energy, DemoSong,
-};
-use crate::nebbia_upstream::UpstreamNebbiaEngine;
+use crate::lyrics::{build_song_from_lrc, LyricSong};
+use crate::lumiere_upstream::core::Theme;
+use crate::nebbia_upstream::{NebbiaAnalysis, NebbiaState, UpstreamNebbiaEngine};
+use crate::hanabi_upstream::UpstreamHanabiEngine;
+use crate::machi_upstream::UpstreamMachiEngine;
+use crate::metaphor_upstream::UpstreamMetaphorEngine;
+use crate::monet_portrait::MonetPortraitStage;
+use crate::monet_upstream::MonetCache;
+use crate::partita_upstream::PartitaCache;
 use crate::quad::{QuadInstance, QuadStage};
 use crate::shaders::{BLOOM_COMBINE_WGSL, BLOOM_DOWN_WGSL, BLOOM_UP_WGSL};
 use crate::sonnet_upstream::UpstreamSonnetEngine;
+use crate::still_upstream::StillCache;
+use crate::tempera_upstream::UpstreamTemperaEngine;
+use crate::tilt_upstream::TiltCache;
 
 const BLOOM_LEVELS: usize = 4;
 
@@ -137,6 +148,8 @@ struct GpuState {
     linear_sampler: wgpu::Sampler,
 
     quads: QuadStage,
+    monet_portrait: MonetPortraitStage,
+    translation: Option<TranslationLayer>,
 
     bloom_down_pipe: wgpu::RenderPipeline,
     bloom_down_bgl: wgpu::BindGroupLayout,
@@ -193,7 +206,8 @@ impl GpuState {
             ..Default::default()
         });
 
-        let quads = QuadStage::new(&device, &linear_sampler, hdr_format);
+        let quads = QuadStage::new(&device, &linear_sampler, hdr_format, swap_format);
+        let monet_portrait = MonetPortraitStage::new(&device, &queue, swap_format);
 
         let bloom_down_bgl = create_tex1_bgl(&device, "bloom_down_bgl");
         let bloom_down_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -286,6 +300,8 @@ impl GpuState {
             queue,
             linear_sampler,
             quads,
+            monet_portrait,
+            translation: None,
             bloom_down_pipe,
             bloom_down_bgl,
             bloom_down_bufs,
@@ -304,6 +320,8 @@ impl GpuState {
             return;
         }
         self.swap_format = swap_format;
+        self.quads.rebuild_swap_pipeline(&self.device, swap_format);
+        self.monet_portrait.rebuild_swap_pipeline(&self.device, swap_format);
         let combine_pl = self.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: None,
             bind_group_layouts: &[&self.combine_bgl],
@@ -326,6 +344,22 @@ impl GpuState {
 
 type Cover = (std::sync::Arc<Vec<u8>>, u32, u32);
 
+/// Draw onto the same swapchain image as the subsequent transparent foreground.
+#[allow(clippy::too_many_arguments)]
+fn render_shared_swap_background(
+    gpu: &GpuState, background: &mut Option<UpstreamBackgroundsEngine>, pending: &mut Option<Cover>,
+    encoder: &mut wgpu::CommandEncoder, target: &wgpu::TextureView, width: u32, height: u32,
+    mode: BgMode, dt: f32, audio: &folia_core::AudioFrame, paused: bool, options: MotionOptions,
+) -> bool {
+    if mode == BgMode::Off { return false; }
+    let bg = background.get_or_insert_with(|| UpstreamBackgroundsEngine::new(&gpu.device, &gpu.queue, gpu.swap_format));
+    if let Some((rgba, w, h)) = pending.take() {
+        bg.set_cover_art(&gpu.device, &gpu.queue, &rgba, w, h);
+    }
+    bg.render(&gpu.queue, encoder, target, width, height, mode, dt, audio, paused, options.daylight);
+    true
+}
+
 pub struct FoliaRenderer {
     instance: wgpu::Instance,
     gpu: Option<GpuState>,
@@ -335,30 +369,39 @@ pub struct FoliaRenderer {
     targets: Option<OffscreenTargets>,
 
     atlas: GlyphAtlas,
-    song: DemoSong,
+    song: Option<LyricSong>,
+    nebbia_analysis: NebbiaAnalysis,
     quads_scratch: Vec<QuadInstance>,
     upstream_lumiere: Option<UpstreamLumiereEngine>,
     upstream_nebbia: Option<UpstreamNebbiaEngine>,
     upstream_sonnet: Option<UpstreamSonnetEngine>,
+    upstream_tempera: Option<UpstreamTemperaEngine>,
+    upstream_hanabi: Option<UpstreamHanabiEngine>,
+    upstream_machi: Option<UpstreamMachiEngine>,
+    upstream_metaphor: Option<UpstreamMetaphorEngine>,
+    upstream_cappella: Option<UpstreamCappellaEngine>,
+    still_cache: StillCache,
+    partita_cache: PartitaCache,
+    tilt_cache: TiltCache,
+    cadenza_cache: CadenzaCache,
+    claddagh_cache: CladdaghCache,
+    monet_cache: MonetCache,
     upstream_bg: Option<UpstreamBackgroundsEngine>,
     upstream_bg_hdr: Option<UpstreamBackgroundsEngine>,
     cached_cover: Option<Cover>,
     pending_cover: Option<Cover>,
     pending_cover_hdr: Option<Cover>,
+    pending_cover_monet: Option<Cover>,
+    pending_cover_cappella: Option<Cover>,
 
     pub options: MotionOptions,
     pub mode: VisualMode,
     pub bg_mode: BgMode,
     pub paused: bool,
-    pub song_time: f32,
     clock: crate::stability::PlaybackClock,
     audio_env: crate::stability::AudioEnvelope,
     analyser: crate::analyser::Analyser,
     last_pcm: Option<Instant>,
-    use_pcm: bool,
-    pub is_live_line: bool,
-    live_prev_line: Option<String>,
-    live_seq: usize,
     last_tick: Instant,
     fps_accum: f32,
     fps_frames: u32,
@@ -373,9 +416,7 @@ impl FoliaRenderer {
             backends: wgpu::Backends::VULKAN,
             ..Default::default()
         });
-        log::info!("Loading FontSystem & DemoSong...");
         let atlas = GlyphAtlas::new();
-        let song = build_demo_song();
         log::info!("FoliaRenderer ready (waiting for ANativeWindow)");
 
         Self {
@@ -386,29 +427,38 @@ impl FoliaRenderer {
             _window_keep: None,
             targets: None,
             atlas,
-            song,
+            song: None,
+            nebbia_analysis: NebbiaAnalysis::default(),
             quads_scratch: Vec::with_capacity(2048),
             upstream_lumiere: None,
             upstream_nebbia: None,
             upstream_sonnet: None,
+            upstream_tempera: None,
+            upstream_hanabi: None,
+            upstream_machi: None,
+            upstream_metaphor: None,
+            upstream_cappella: None,
+            still_cache: StillCache::default(),
+            partita_cache: PartitaCache::default(),
+            tilt_cache: TiltCache::default(),
+            cadenza_cache: CadenzaCache::default(),
+            claddagh_cache: CladdaghCache::default(),
+            monet_cache: MonetCache::default(),
             upstream_bg: None,
             upstream_bg_hdr: None,
             cached_cover: None,
             pending_cover: None,
             pending_cover_hdr: None,
+            pending_cover_monet: None,
+            pending_cover_cappella: None,
             options: MotionOptions::default(),
             mode: VisualMode::Lumiere,
             bg_mode: BgMode::Latent,
-            paused: false,
-            song_time: 0.5,
-            clock: crate::stability::PlaybackClock::new(0.5),
+            paused: true,
+            clock: crate::stability::PlaybackClock::new(0.0),
             audio_env: crate::stability::AudioEnvelope::default(),
             analyser,
             last_pcm: None,
-            use_pcm: false,
-            is_live_line: false,
-            live_prev_line: None,
-            live_seq: 0,
             last_tick: Instant::now(),
             fps_accum: 0.0,
             fps_frames: 0,
@@ -429,12 +479,24 @@ impl FoliaRenderer {
         let cover = (rgba, width, height);
         self.cached_cover = Some(cover.clone());
         self.pending_cover_hdr = Some(cover.clone());
+        self.pending_cover_monet = Some(cover.clone());
+        self.pending_cover_cappella = Some(cover.clone());
         self.pending_cover = Some(cover);
     }
 
     pub fn set_mode(&mut self, mode: VisualMode) {
         if self.mode == mode {
             return;
+        }
+        if self.mode.uses_migrated_fonts() != mode.uses_migrated_fonts() {
+            self.atlas.switch_style_family(mode.uses_migrated_fonts());
+            // UV and geometry retained by inactive CPU styles belong to their old atlas.
+            self.still_cache = Default::default();
+            self.partita_cache = Default::default();
+            self.tilt_cache = Default::default();
+            self.cadenza_cache = Default::default();
+            self.claddagh_cache = Default::default();
+            self.monet_cache = Default::default();
         }
         self.mode = mode;
         if mode != VisualMode::Lumiere {
@@ -446,16 +508,44 @@ impl FoliaRenderer {
         if mode != VisualMode::Sonnet {
             self.upstream_sonnet = None;
         }
+        if mode != VisualMode::Tempera {
+            self.upstream_tempera = None;
+        }
+        if mode != VisualMode::Hanabi {
+            self.upstream_hanabi = None;
+        }
+        if mode != VisualMode::Machi {
+            self.upstream_machi = None;
+        }
+        if mode != VisualMode::Metaphor {
+            self.upstream_metaphor = None;
+        }
+        if mode != VisualMode::Cappella {
+            self.upstream_cappella = None;
+        }
         match mode {
-            VisualMode::Lumiere => {
+            VisualMode::Lumiere | VisualMode::Nebbia
+            | VisualMode::Still
+            | VisualMode::Partita
+            | VisualMode::Tilt
+            | VisualMode::Cadenza
+            | VisualMode::Claddagh
+            | VisualMode::Monet
+            | VisualMode::Tempera
+            | VisualMode::Hanabi
+            | VisualMode::Machi
+            | VisualMode::Metaphor
+            | VisualMode::Cappella => {
                 self.upstream_bg_hdr = None;
                 if self.upstream_bg.is_none() {
                     self.pending_cover = self.cached_cover.clone();
                 }
-            }
-            VisualMode::Nebbia => {
-                self.upstream_bg = None;
-                self.upstream_bg_hdr = None;
+                if mode == VisualMode::Monet && self.pending_cover_monet.is_none() {
+                    self.pending_cover_monet = self.cached_cover.clone();
+                }
+                if mode == VisualMode::Cappella && self.pending_cover_cappella.is_none() {
+                    self.pending_cover_cappella = self.cached_cover.clone();
+                }
             }
             VisualMode::Sonnet | VisualMode::Classic => {
                 self.upstream_bg = None;
@@ -552,7 +642,18 @@ impl FoliaRenderer {
         self.atlas.dirty_max_y = ATLAS_SIZE;
     }
 
-    pub fn resize(&mut self, width: u32, height: u32) {
+    /// Android may give the same SurfaceHolder a new underlying native window.
+    pub fn change_surface(&mut self, window: Option<NativeWindow>, width: u32, height: u32) {
+        if let Some(new) = window {
+            if self._window_keep.as_ref().map(|w| w.ptr()) != Some(new.ptr()) {
+                self.set_surface(new, width, height);
+                return;
+            }
+        }
+        self.resize(width, height);
+    }
+
+    fn resize(&mut self, width: u32, height: u32) {
         let w = width.max(64);
         let h = height.max(64);
         if let (Some(gpu), Some(surface), Some(cfg)) =
@@ -576,74 +677,46 @@ impl FoliaRenderer {
         self.upstream_lumiere = None;
         self.upstream_nebbia = None;
         self.upstream_sonnet = None;
+        self.upstream_tempera = None;
+        self.upstream_hanabi = None;
+        self.upstream_machi = None;
+        self.upstream_metaphor = None;
+        self.upstream_cappella = None;
         self.upstream_bg = None;
         self.upstream_bg_hdr = None;
         self.pending_cover = self.cached_cover.clone();
         self.pending_cover_hdr = self.cached_cover.clone();
+        self.pending_cover_monet = self.cached_cover.clone();
+        self.pending_cover_cappella = self.cached_cover.clone();
     }
 
     pub fn song_duration(&self) -> f32 {
-        self.song.duration
+        self.song.as_ref().map_or(0., |song| song.duration)
     }
 
-    pub fn set_live_lrc(&mut self, lrc: &str, position_sec: f32, duration_ms: u64, is_playing: bool) {
-        if let Some(parsed) = build_song_from_lrc(lrc, duration_ms) {
-            log::info!(
-                "Loaded live LRC: {} lines, dur={:.1}s, pos={:.1}s, playing={}",
-                parsed.lines.len(),
-                parsed.duration,
-                position_sec,
-                is_playing
-            );
-            self.use_pcm = lrc.trim_start().starts_with('{');
-            self.analyser.reset();
-            self.audio_env.reset();
-            self.last_pcm = None;
-            self.last_tick = Instant::now();
-            self.song = parsed;
-            let clamped = position_sec.clamp(0.0, self.song.duration);
-            self.clock.hard_set(clamped);
-            self.song_time = clamped;
-            self.paused = !is_playing;
-            self.is_live_line = false;
-            self.live_prev_line = None;
-        }
+    pub fn song_time(&self) -> f32 {
+        self.clock.song_time
     }
 
-    pub fn push_live_line(&mut self, line: &str, next_line: &str, is_playing: bool) {
-        let clean = line.trim();
-        if clean.is_empty() {
-            return;
-        }
-        let prev = self.live_prev_line.as_deref();
-        self.live_seq = self.live_seq.wrapping_add(1);
-        self.song = build_live_line_song(prev, clean, next_line, self.live_seq);
-        self.live_prev_line = Some(clean.to_string());
-        self.clock.hard_set(0.06);
-        self.song_time = 0.06;
-        self.paused = !is_playing;
-        self.is_live_line = true;
+    pub fn set_lyrics(&mut self, lyrics: &str, title: &str, artist: &str, position_sec: f32, duration_ms: u64, is_playing: bool) {
+        // Never reuse another track or simulate playback when parsing fails.
+        self.song = build_song_from_lrc(lyrics, duration_ms);
+        if let Some(song) = &mut self.song { song.fill_track_labels(title, artist); }
+        self.nebbia_analysis = NebbiaAnalysis::from_payload(lyrics);
+        self.analyser.reset();
+        self.audio_env.reset();
+        self.last_pcm = None;
+        self.last_tick = Instant::now();
+        self.clock.hard_set(position_sec.clamp(0., self.song_duration()));
+        self.paused = !is_playing || self.song.is_none();
     }
 
     pub fn sync_playback(&mut self, position_sec: f32, is_playing: bool) {
+        let Some(song) = &self.song else { return };
         self.paused = !is_playing;
-        if !self.is_live_line {
-            if self.clock.sync(position_sec, self.song.duration, is_playing) {
-                self.last_tick = Instant::now();
-                self.song_time = self.clock.song_time;
-            }
+        if self.clock.sync(position_sec, song.duration, is_playing) {
+            self.last_tick = Instant::now();
         }
-    }
-
-    pub fn use_demo_song(&mut self) {
-        self.use_pcm = false;
-        self.audio_env.reset();
-        self.song = build_demo_song();
-        self.clock.hard_set(0.5);
-        self.song_time = 0.5;
-        self.paused = false;
-        self.is_live_line = false;
-        self.live_prev_line = None;
     }
 
     fn finish_frame_stats(&mut self, frame_start: Instant, elapsed: f32) {
@@ -662,28 +735,20 @@ impl FoliaRenderer {
         }
     }
 
-    pub fn render_frame(&mut self) {
+    /// True only when a swapchain frame was submitted and handed to the compositor.
+    pub fn render_frame(&mut self) -> bool {
         let frame_start = Instant::now();
         let elapsed = frame_start.duration_since(self.last_tick).as_secs_f32();
         let dt = elapsed.min(0.05);
         self.last_tick = frame_start;
 
-        // Keep clock strictly monotonic forward while playing; only Replay/Seek sets song_time externally.
-        if (self.song_time - self.clock.song_time).abs() > 0.001 && self.song_time == 0.0 {
-            self.clock.hard_set(0.0);
-        }
-        self.song_time = self.clock.advance(
-            dt,
-            self.song.duration,
-            self.is_live_line,
-            self.use_pcm,
-            self.paused,
-        );
+        let Some(song) = self.song.as_ref() else { return false };
+        let t = self.clock.advance(dt, song.duration, self.paused);
 
         let (Some(gpu), Some(surface), Some(targets)) =
             (self.gpu.as_mut(), self.surface.as_ref(), self.targets.as_ref())
         else {
-            return;
+            return false;
         };
 
         let frame = match surface.get_current_texture() {
@@ -692,39 +757,22 @@ impl FoliaRenderer {
                 if let Some(cfg) = self.surface_cfg.as_ref() {
                     surface.configure(&gpu.device, cfg);
                 }
-                return;
+                return false;
             }
-            Err(_) => return,
+            Err(_) => return false,
         };
 
         let swap_view = frame.texture.create_view(&wgpu::TextureViewDescriptor::default());
         let w = targets.width as f32;
         let h = targets.height as f32;
-        let t = self.song_time;
-        let raw_audio = if self.use_pcm {
-            if self.analyser.pending() {
-                self.last_pcm = Some(frame_start);
-            }
-            let fresh = self.last_pcm.is_some_and(|at| at.elapsed().as_millis() < 250);
-            *self
-                .analyser
-                .frame(!self.paused && fresh, crate::lumiere_upstream::audio::wall_ms())
-        } else if self.paused {
-            AudioFrame::SILENT
-        } else {
-            let (power, bass, treble) = sample_audio_energy(&self.song, t);
-            AudioFrame {
-                power: power * 220.0,
-                bass: bass * 235.0,
-                treble: treble * 230.0,
-                low_mid: power * 180.0,
-                mid: power * 170.0,
-                vocal: power * 190.0,
-                has_spectrum: true,
-                ..AudioFrame::SILENT
-            }
-        };
-        let audio = self.audio_env.step(&raw_audio, dt, self.paused);
+        if self.analyser.pending() {
+            self.last_pcm = Some(frame_start);
+        }
+        let fresh = self.last_pcm.is_some_and(|at| at.elapsed().as_millis() < 250);
+        let raw_audio = self.analyser.frame(
+            !self.paused && fresh, crate::lumiere_upstream::audio::wall_ms(),
+        );
+        let audio = self.audio_env.step(raw_audio, dt, self.paused);
         let power = self.audio_env.power;
 
         match self.mode {
@@ -736,7 +784,7 @@ impl FoliaRenderer {
                 let post = son.prepare_frame(
                     targets.width,
                     targets.height,
-                    &self.song,
+                    song,
                     &mut self.atlas,
                     t,
                     dt,
@@ -773,6 +821,7 @@ impl FoliaRenderer {
                             dt,
                             &audio,
                             self.paused,
+                            self.options.daylight,
                         );
                     }
                 } else {
@@ -812,7 +861,7 @@ impl FoliaRenderer {
                 gpu.queue.submit(Some(encoder.finish()));
                 frame.present();
                 self.finish_frame_stats(frame_start, elapsed);
-                return;
+                return true;
             }
             VisualMode::Nebbia => {
                 if self.upstream_nebbia.is_none() {
@@ -826,6 +875,11 @@ impl FoliaRenderer {
                 let mut encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
                     label: Some("upstream_nebbia_enc"),
                 });
+                let has_custom_bg = render_shared_swap_background(
+                    gpu, &mut self.upstream_bg, &mut self.pending_cover, &mut encoder, &swap_view,
+                    targets.width, targets.height, self.bg_mode, if self.paused { 0.0 } else { dt }, &audio, self.paused, self.options,
+                );
+                let theme = Theme::for_options(self.options);
                 neb.render(
                     &gpu.device,
                     &gpu.queue,
@@ -833,16 +887,20 @@ impl FoliaRenderer {
                     &swap_view,
                     targets.width,
                     targets.height,
-                    &self.song,
+                    song,
                     t,
                     dt,
                     audio.vocal,
                     self.options.font_scale,
+                    NebbiaState {
+                        theme: &theme, daylight: self.options.daylight, shared_background: has_custom_bg,
+                        paused: self.paused, smart: self.nebbia_analysis.at(f64::from(t)),
+                    },
                 );
                 gpu.queue.submit(Some(encoder.finish()));
                 frame.present();
                 self.finish_frame_stats(frame_start, elapsed);
-                return;
+                return true;
             }
             VisualMode::Lumiere => {
                 if self.upstream_lumiere.is_none() {
@@ -852,38 +910,14 @@ impl FoliaRenderer {
                         gpu.swap_format,
                     ));
                 }
-                if self.bg_mode != BgMode::Off && self.upstream_bg.is_none() {
-                    self.upstream_bg = Some(UpstreamBackgroundsEngine::new(
-                        &gpu.device,
-                        &gpu.queue,
-                        gpu.swap_format,
-                    ));
-                }
-                if let Some(bg_eng) = self.upstream_bg.as_mut()
-                    && let Some((rgba, cw, ch)) = self.pending_cover.take()
-                {
-                    bg_eng.set_cover_art(&gpu.device, &gpu.queue, &rgba, cw, ch);
-                }
                 let lum = self.upstream_lumiere.as_mut().unwrap();
                 let mut encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
                     label: Some("upstream_lumiere_enc"),
                 });
-                let has_custom_bg = self.bg_mode != BgMode::Off;
-                if has_custom_bg {
-                    if let Some(bg_eng) = self.upstream_bg.as_mut() {
-                        bg_eng.render(
-                            &gpu.queue,
-                            &mut encoder,
-                            &swap_view,
-                            targets.width,
-                            targets.height,
-                            self.bg_mode,
-                            dt,
-                            &audio,
-                            self.paused,
-                        );
-                    }
-                }
+                let has_custom_bg = render_shared_swap_background(
+                    gpu, &mut self.upstream_bg, &mut self.pending_cover, &mut encoder, &swap_view,
+                    targets.width, targets.height, self.bg_mode, dt, &audio, self.paused, self.options,
+                );
                 lum.render(
                     &gpu.device,
                     &gpu.queue,
@@ -891,15 +925,448 @@ impl FoliaRenderer {
                     &swap_view,
                     targets.width,
                     targets.height,
-                    &self.song,
+                    song,
                     t,
                     audio,
                     has_custom_bg,
+                    self.options,
                 );
                 gpu.queue.submit(Some(encoder.finish()));
                 frame.present();
                 self.finish_frame_stats(frame_start, elapsed);
-                return;
+                return true;
+            }
+            VisualMode::Still
+            | VisualMode::Partita
+            | VisualMode::Tilt
+            | VisualMode::Cadenza
+            | VisualMode::Claddagh => {
+                let (inst_count, bg_rgb, enc_label, pass_label) = match self.mode {
+                    VisualMode::Still => {
+                        let (still_quads, bg_rgb) = self.still_cache.prepare(
+                            song,
+                            t,
+                            self.options,
+                            w,
+                            h,
+                            &mut self.atlas,
+                        );
+                        gpu.quads.upload_atlas(&gpu.queue, &mut self.atlas);
+                        let inst_count = gpu.quads.prepare(&gpu.queue, w, h, still_quads);
+                        (inst_count, bg_rgb, "upstream_still_enc", "upstream_still_pass")
+                    }
+                    VisualMode::Partita => {
+                        let bg_rgb = self.partita_cache.build_frame(
+                            song,
+                            t,
+                            self.options,
+                            w,
+                            h,
+                            &mut self.atlas,
+                            &mut self.quads_scratch,
+                        );
+                        gpu.quads.upload_atlas(&gpu.queue, &mut self.atlas);
+                        let inst_count = gpu.quads.prepare(&gpu.queue, w, h, &self.quads_scratch);
+                        (inst_count, bg_rgb, "upstream_partita_enc", "upstream_partita_pass")
+                    }
+                    VisualMode::Tilt => {
+                        let bg_rgb = self.tilt_cache.build_frame(
+                            song,
+                            t,
+                            self.options,
+                            w,
+                            h,
+                            &mut self.atlas,
+                            &mut self.quads_scratch,
+                        );
+                        gpu.quads.upload_atlas(&gpu.queue, &mut self.atlas);
+                        let inst_count = gpu.quads.prepare(&gpu.queue, w, h, &self.quads_scratch);
+                        (inst_count, bg_rgb, "upstream_tilt_enc", "upstream_tilt_pass")
+                    }
+                    VisualMode::Cadenza => {
+                        let bg_rgb = self.cadenza_cache.build_frame(
+                            song,
+                            t,
+                            power,
+                            self.options,
+                            w,
+                            h,
+                            &mut self.atlas,
+                            &mut self.quads_scratch,
+                        );
+                        gpu.quads.upload_atlas(&gpu.queue, &mut self.atlas);
+                        let inst_count = gpu.quads.prepare(&gpu.queue, w, h, &self.quads_scratch);
+                        (inst_count, bg_rgb, "upstream_cadenza_enc", "upstream_cadenza_pass")
+                    }
+                    VisualMode::Claddagh => {
+                        let bg_rgb = self.claddagh_cache.build_frame(
+                            song,
+                            t,
+                            dt,
+                            &audio,
+                            self.paused,
+                            self.options,
+                            w,
+                            h,
+                            &mut self.atlas,
+                            &mut self.quads_scratch,
+                        );
+                        gpu.quads.upload_atlas(&gpu.queue, &mut self.atlas);
+                        let inst_count = gpu.quads.prepare(&gpu.queue, w, h, &self.quads_scratch);
+                        (inst_count, bg_rgb, "upstream_claddagh_enc", "upstream_claddagh_pass")
+                    }
+                    _ => unreachable!(),
+                };
+
+                let mut encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some(enc_label),
+                });
+                let has_custom_bg = self.bg_mode != BgMode::Off;
+                render_shared_swap_background(gpu, &mut self.upstream_bg, &mut self.pending_cover,
+                    &mut encoder, &swap_view, targets.width, targets.height, self.bg_mode,
+                    if self.paused { 0.0 } else { dt }, &audio, self.paused, self.options);
+                {
+                    let load_op = if has_custom_bg {
+                        wgpu::LoadOp::Load
+                    } else {
+                        wgpu::LoadOp::Clear(wgpu::Color {
+                            r: bg_rgb[0],
+                            g: bg_rgb[1],
+                            b: bg_rgb[2],
+                            a: 1.0,
+                        })
+                    };
+                    let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some(pass_label),
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: &swap_view,
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load: load_op,
+                                store: wgpu::StoreOp::Store,
+                            },
+                        })],
+                        depth_stencil_attachment: None,
+                        timestamp_writes: None,
+                        occlusion_query_set: None,
+                    });
+                    gpu.quads.draw_swap(&mut rpass, inst_count);
+                }
+                TranslationLayer::append(&mut gpu.translation, &gpu.device, &gpu.queue, &mut encoder,
+                    &swap_view, gpu.swap_format, targets.width, targets.height, self.mode, song, t,
+                    self.options, &mut self.atlas);
+                gpu.queue.submit(Some(encoder.finish()));
+                frame.present();
+                self.finish_frame_stats(frame_start, elapsed);
+                return true;
+            }
+            VisualMode::Monet => {
+                if let Some((rgba, cw, ch)) = self.pending_cover_monet.take() {
+                    gpu.monet_portrait.set_cover_art(&gpu.device, &gpu.queue, &rgba, cw, ch);
+                }
+                let frame_out = self.monet_cache.build_frame(
+                    song,
+                    t,
+                    &audio,
+                    self.options,
+                    w,
+                    h,
+                    &mut self.atlas,
+                    &mut self.quads_scratch,
+                );
+                gpu.quads.upload_atlas(&gpu.queue, &mut self.atlas);
+                let total = gpu.quads.prepare(&gpu.queue, w, h, &self.quads_scratch) as u32;
+                gpu.quads.prepare_clip(&gpu.queue, w, h, frame_out.rail_clip_phys);
+                if let Some(portrait_draw) = frame_out.portrait {
+                    gpu.monet_portrait.prepare(&gpu.queue, w, h, portrait_draw);
+                }
+
+                let overlay_idx = frame_out.portrait_overlay_idx.min(total);
+                let before_rail = frame_out.before_rail_count.min(total).max(overlay_idx);
+                let rail_end = frame_out.rail_end_count.min(total).max(before_rail);
+
+                let mut encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("upstream_monet_enc"),
+                });
+                let has_custom_bg = self.bg_mode != BgMode::Off;
+                render_shared_swap_background(gpu, &mut self.upstream_bg, &mut self.pending_cover,
+                    &mut encoder, &swap_view, targets.width, targets.height, self.bg_mode,
+                    if self.paused { 0.0 } else { dt }, &audio, self.paused, self.options);
+                {
+                    let bg_rgb = frame_out.clear_rgb;
+                    let load_op = if has_custom_bg {
+                        wgpu::LoadOp::Load
+                    } else {
+                        wgpu::LoadOp::Clear(wgpu::Color {
+                            r: bg_rgb[0],
+                            g: bg_rgb[1],
+                            b: bg_rgb[2],
+                            a: 1.0,
+                        })
+                    };
+                    let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("upstream_monet_pass"),
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: &swap_view,
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load: load_op,
+                                store: wgpu::StoreOp::Store,
+                            },
+                        })],
+                        depth_stencil_attachment: None,
+                        timestamp_writes: None,
+                        occlusion_query_set: None,
+                    });
+                    gpu.quads.draw_swap_range(&mut rpass, 0..overlay_idx, false);
+                    if frame_out.portrait.is_some() {
+                        gpu.monet_portrait.draw(&mut rpass);
+                    }
+                    gpu.quads.draw_swap_range(&mut rpass, overlay_idx..before_rail, false);
+                    gpu.quads.draw_swap_range(&mut rpass, before_rail..rail_end, true);
+                    gpu.quads.draw_swap_range(&mut rpass, rail_end..total, false);
+                }
+                gpu.queue.submit(Some(encoder.finish()));
+                frame.present();
+                self.finish_frame_stats(frame_start, elapsed);
+                return true;
+            }
+            VisualMode::Tempera => {
+                if self.upstream_tempera.is_none() {
+                    self.upstream_tempera = Some(UpstreamTemperaEngine::new(
+                        &gpu.device,
+                        gpu.swap_format,
+                    ));
+                }
+                let has_custom_bg = self.bg_mode != BgMode::Off;
+                let ranges = {
+                    let tem = self.upstream_tempera.as_mut().unwrap();
+                    tem.rebuild_swap_pipeline(&gpu.device, gpu.swap_format);
+                    tem.prepare_frame(
+                        song,
+                        targets.width,
+                        targets.height,
+                        t,
+                        self.options,
+                        &mut self.atlas,
+                        has_custom_bg,
+                    )
+                };
+                gpu.quads.upload_atlas(&gpu.queue, &mut self.atlas);
+                let mut encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("upstream_tempera_enc"),
+                });
+                render_shared_swap_background(gpu, &mut self.upstream_bg, &mut self.pending_cover,
+                    &mut encoder, &swap_view, targets.width, targets.height, self.bg_mode,
+                    if self.paused { 0.0 } else { dt }, &audio, self.paused, self.options);
+                self.upstream_tempera.as_mut().unwrap().draw_prepared(
+                    &gpu.device,
+                    &gpu.queue,
+                    &mut encoder,
+                    &swap_view,
+                    &gpu.quads.atlas_tex,
+                    targets.width,
+                    targets.height,
+                    &ranges,
+                    has_custom_bg,
+                );
+                TranslationLayer::append(&mut gpu.translation, &gpu.device, &gpu.queue, &mut encoder,
+                    &swap_view, gpu.swap_format, targets.width, targets.height, self.mode, song, t,
+                    self.options, &mut self.atlas);
+                gpu.queue.submit(Some(encoder.finish()));
+                frame.present();
+                self.finish_frame_stats(frame_start, elapsed);
+                return true;
+            }
+            VisualMode::Hanabi => {
+                if self.upstream_hanabi.is_none() {
+                    self.upstream_hanabi = Some(UpstreamHanabiEngine::new(
+                        &gpu.device,
+                        &gpu.queue,
+                        gpu.swap_format,
+                    ));
+                }
+                let has_custom_bg = self.bg_mode != BgMode::Off;
+                let plan = {
+                    let han = self.upstream_hanabi.as_mut().unwrap();
+                    han.rebuild_swap_pipeline(&gpu.device, gpu.swap_format);
+                    han.prepare_frame(
+                        song,
+                        targets.width,
+                        targets.height,
+                        t,
+                        dt,
+                        &audio,
+                        self.paused,
+                        self.options,
+                        &mut self.atlas,
+                        has_custom_bg,
+                    )
+                };
+                gpu.quads.upload_atlas(&gpu.queue, &mut self.atlas);
+                let mut encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("upstream_hanabi_enc"),
+                });
+                render_shared_swap_background(gpu, &mut self.upstream_bg, &mut self.pending_cover,
+                    &mut encoder, &swap_view, targets.width, targets.height, self.bg_mode,
+                    if self.paused { 0.0 } else { dt }, &audio, self.paused, self.options);
+                self.upstream_hanabi.as_mut().unwrap().draw_prepared(
+                    &gpu.device,
+                    &gpu.queue,
+                    &mut encoder,
+                    &swap_view,
+                    &gpu.quads.atlas_tex,
+                    targets.width,
+                    targets.height,
+                    &plan,
+                    has_custom_bg,
+                );
+                TranslationLayer::append(&mut gpu.translation, &gpu.device, &gpu.queue, &mut encoder,
+                    &swap_view, gpu.swap_format, targets.width, targets.height, self.mode, song, t,
+                    self.options, &mut self.atlas);
+                gpu.queue.submit(Some(encoder.finish()));
+                frame.present();
+                self.finish_frame_stats(frame_start, elapsed);
+                return true;
+            }
+            VisualMode::Machi => {
+                if self.upstream_machi.is_none() {
+                    self.upstream_machi = Some(UpstreamMachiEngine::new(
+                        &gpu.device,
+                        &gpu.queue,
+                        gpu.swap_format,
+                        song,
+                        self.options,
+                        &mut self.atlas,
+                    ));
+                }
+                let has_custom_bg = self.bg_mode != BgMode::Off;
+                let mut encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("upstream_machi_enc"),
+                });
+                render_shared_swap_background(gpu, &mut self.upstream_bg, &mut self.pending_cover,
+                    &mut encoder, &swap_view, targets.width, targets.height, self.bg_mode,
+                    if self.paused { 0.0 } else { dt }, &audio, self.paused, self.options);
+                let swap_is_srgb = gpu.swap_format.is_srgb();
+                let machi = self.upstream_machi.as_mut().unwrap();
+                machi.rebuild_swap_pipeline(&gpu.device, gpu.swap_format);
+                machi.render(
+                    &gpu.device,
+                    &gpu.queue,
+                    &mut encoder,
+                    &swap_view,
+                    targets.width,
+                    targets.height,
+                    song,
+                    t,
+                    dt,
+                    &audio,
+                    self.paused,
+                    self.options,
+                    &mut self.atlas,
+                    has_custom_bg,
+                    swap_is_srgb,
+                );
+                TranslationLayer::append(&mut gpu.translation, &gpu.device, &gpu.queue, &mut encoder,
+                    &swap_view, gpu.swap_format, targets.width, targets.height, self.mode, song, t,
+                    self.options, &mut self.atlas);
+                gpu.queue.submit(Some(encoder.finish()));
+                frame.present();
+                self.finish_frame_stats(frame_start, elapsed);
+                return true;
+            }
+            VisualMode::Metaphor => {
+                if self.upstream_metaphor.is_none() {
+                    let aspect = w.max(1.0) / h.max(1.0);
+                    self.upstream_metaphor = Some(UpstreamMetaphorEngine::new(
+                        &gpu.device,
+                        &gpu.queue,
+                        gpu.swap_format,
+                        song,
+                        self.options,
+                        aspect,
+                    ));
+                }
+                let has_custom_bg = self.bg_mode != BgMode::Off;
+                let mut encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("upstream_metaphor_enc"),
+                });
+                render_shared_swap_background(gpu, &mut self.upstream_bg, &mut self.pending_cover,
+                    &mut encoder, &swap_view, targets.width, targets.height, self.bg_mode,
+                    if self.paused { 0.0 } else { dt }, &audio, self.paused, self.options);
+                let swap_is_srgb = gpu.swap_format.is_srgb();
+                let metaphor = self.upstream_metaphor.as_mut().unwrap();
+                metaphor.rebuild_swap_pipeline(&gpu.device, gpu.swap_format);
+                metaphor.render(
+                    &gpu.device,
+                    &gpu.queue,
+                    &mut encoder,
+                    &swap_view,
+                    targets.width,
+                    targets.height,
+                    song,
+                    t,
+                    dt,
+                    &audio,
+                    self.paused,
+                    self.options,
+                    &mut self.atlas,
+                    has_custom_bg,
+                    swap_is_srgb,
+                );
+                TranslationLayer::append(&mut gpu.translation, &gpu.device, &gpu.queue, &mut encoder,
+                    &swap_view, gpu.swap_format, targets.width, targets.height, self.mode, song, t,
+                    self.options, &mut self.atlas);
+                gpu.queue.submit(Some(encoder.finish()));
+                frame.present();
+                self.finish_frame_stats(frame_start, elapsed);
+                return true;
+            }
+            VisualMode::Cappella => {
+                if self.upstream_cappella.is_none() {
+                    self.upstream_cappella = Some(UpstreamCappellaEngine::new(
+                        &gpu.device,
+                        &gpu.queue,
+                        gpu.swap_format,
+                        song,
+                        self.options,
+                    ));
+                }
+                if let Some(capp) = self.upstream_cappella.as_mut()
+                    && let Some((rgba, cw, ch)) = self.pending_cover_cappella.take()
+                {
+                    capp.set_cover_art(&gpu.device, &gpu.queue, &rgba, cw, ch);
+                }
+                let has_custom_bg = self.bg_mode != BgMode::Off;
+                let mut encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("upstream_cappella_enc"),
+                });
+                render_shared_swap_background(gpu, &mut self.upstream_bg, &mut self.pending_cover,
+                    &mut encoder, &swap_view, targets.width, targets.height, self.bg_mode,
+                    if self.paused { 0.0 } else { dt }, &audio, self.paused, self.options);
+                let swap_is_srgb = gpu.swap_format.is_srgb();
+                let cappella = self.upstream_cappella.as_mut().unwrap();
+                cappella.rebuild_swap_pipeline(&gpu.device, gpu.swap_format);
+                cappella.render(
+                    &gpu.queue,
+                    &mut encoder,
+                    &swap_view,
+                    targets.width,
+                    targets.height,
+                    song,
+                    t,
+                    self.options,
+                    &mut self.atlas,
+                    has_custom_bg,
+                    swap_is_srgb,
+                );
+                TranslationLayer::append(&mut gpu.translation, &gpu.device, &gpu.queue, &mut encoder,
+                    &swap_view, gpu.swap_format, targets.width, targets.height, self.mode, song, t,
+                    self.options, &mut self.atlas);
+                gpu.queue.submit(Some(encoder.finish()));
+                frame.present();
+                self.finish_frame_stats(frame_start, elapsed);
+                return true;
             }
             VisualMode::Classic => {}
         }
@@ -907,7 +1374,7 @@ impl FoliaRenderer {
         // Classic (流光): instanced typography + HDR Dual-Filter Kawase Bloom
         self.quads_scratch.clear();
         let e = build_classic_frame(
-            &self.song,
+            song,
             t,
             power,
             self.options,
@@ -956,6 +1423,7 @@ impl FoliaRenderer {
                     dt,
                     &audio,
                     self.paused,
+                    self.options.daylight,
                 );
             }
         }
@@ -965,10 +1433,11 @@ impl FoliaRenderer {
             let load_op = if use_shared_background {
                 wgpu::LoadOp::Load
             } else {
+                let bg = Theme::for_options(self.options).background;
                 wgpu::LoadOp::Clear(wgpu::Color {
-                    r: 0.035,
-                    g: 0.035,
-                    b: 0.045,
+                    r: f64::from(bg.r) / 255.0,
+                    g: f64::from(bg.g) / 255.0,
+                    b: f64::from(bg.b) / 255.0,
                     a: 1.0,
                 })
             };
@@ -1149,6 +1618,7 @@ impl FoliaRenderer {
         gpu.queue.submit(Some(encoder.finish()));
         frame.present();
         self.finish_frame_stats(frame_start, elapsed);
+        true
     }
 }
 

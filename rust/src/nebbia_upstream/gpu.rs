@@ -1,22 +1,10 @@
 // Nebbia glass, ring-cached buildings, static noise, quarter/eighth-size fog and the window composite.
 // Pipelines live as long as the renderer; textures change with the size, instance buffers only grow.
 
-use bytemuck::{Pod, Zeroable};
-use crate::lumiere_upstream::compat::{Rectangle, Size};
-use std::sync::Weak;
-#[cfg(feature = "dev")]
-use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-#[cfg(feature = "dev")]
-static LIVE_SLOTS: AtomicUsize = AtomicUsize::new(0);
-
-/// Renderers owned by widgets that are still alive. Release builds omit the counter.
-#[cfg(feature = "dev")]
-pub fn live_slots() -> usize {
-    LIVE_SLOTS.load(Ordering::Relaxed)
-}
-
+use bytemuck::{Pod, Zeroable};
+use crate::lumiere_upstream::compat::Size;
 use crate::lumiere_upstream::core::Theme;
 
 use super::cache::Buildings;
@@ -65,15 +53,12 @@ pub struct Uniforms {
 }
 
 /// One frame for the window shader. Segments and drops belong to this frame, not a process-wide buffer.
-#[derive(Clone)]
 pub struct Pass {
     pub uniforms: Uniforms,
     pub segments: Vec<super::place::Segment>,
     pub drops: Vec<super::place::Drop>,
     /// Local environment time advanced this frame, independent of lyric seeks, clamped to 100 ms.
     pub elapsed: f32,
-    /// The playing page publishes into the shared glass source. A second scene must not replace it.
-    pub publish_blur: bool,
     pub(super) knobs: Knobs,
     pub(super) ice: Vec<[f32; 6]>,
     pub(super) sweeps: Vec<place::WetSegment>,
@@ -81,29 +66,18 @@ pub struct Pass {
     motion: super::beats::DropsMotion,
 }
 
-impl std::fmt::Debug for Pass {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("Pass")
-            .field("uniforms", &self.uniforms)
-            .field("segments", &self.segments.len())
-            .field("drops", &self.drops.len())
-            .finish_non_exhaustive()
-    }
-}
-
 pub(super) struct FrameIn<'a> {
     pub render_scale: f32,
     pub static_mode: bool,
+    pub paused: bool,
     pub lyrics: &'a crate::lumiere_upstream::core::Lyrics,
     pub time: f64,
     pub size: Size,
     pub theme: &'a Theme,
     pub font_scale: f32,
-    pub tuning: &'a crate::nebbia_upstream::tuning_shim::Values,
+    pub tuning: &'a super::tuning::Values,
     pub energy: f32,
     pub elapsed: f32,
-    pub publish_blur: bool,
     pub see_through: bool,
     pub daylight: bool,
     pub smart: crate::lumiere_upstream::core::SmartBeat<'a>,
@@ -111,46 +85,12 @@ pub(super) struct FrameIn<'a> {
     pub motion: &'a mut super::beats::Motion,
 }
 
-/// One frame: lays out the song (cached), collects this frame's wipes and drops, fills the uniforms.
-pub fn frame(
-    lyrics: &crate::lumiere_upstream::core::Lyrics,
-    time: f64,
-    size: Size,
-    theme: &Theme,
-    font_scale: f32,
-    tuning: &crate::nebbia_upstream::tuning_shim::Values,
-    energy: f32,
-) -> Pass {
-    let mut paint = place::Paint::default();
-    let mut voice = super::beats::VocalRain::default();
-    let mut motion = super::beats::Motion::default();
-    frame_in(
-        FrameIn {
-            render_scale: 1.0,
-            static_mode: false,
-            lyrics,
-            time,
-            size,
-            theme,
-            font_scale,
-            tuning,
-            energy,
-            elapsed: 0.0,
-            publish_blur: false,
-            see_through: false,
-            daylight: false,
-            smart: Default::default(),
-            voice: &mut voice,
-            motion: &mut motion,
-        },
-        &mut paint,
-    )
-}
-
+/// Reuse the layout, paint buffers and motion state across the player's frames.
 pub(super) fn frame_in(frame: FrameIn<'_>, paint: &mut place::Paint) -> Pass {
     let FrameIn {
         render_scale,
         static_mode,
+        paused,
         lyrics,
         time,
         size,
@@ -159,7 +99,6 @@ pub(super) fn frame_in(frame: FrameIn<'_>, paint: &mut place::Paint) -> Pass {
         tuning,
         energy,
         elapsed,
-        publish_blur,
         see_through,
         daylight,
         smart,
@@ -167,20 +106,19 @@ pub(super) fn frame_in(frame: FrameIn<'_>, paint: &mut place::Paint) -> Pass {
         motion,
     } = frame;
     super::ink::warm(lyrics);
-    let list = super::tuning::manifest();
     let (width, height) = (size.width.max(1.0), size.height.max(1.0));
     let scene = super::scene::scene(lyrics, width, height, font_scale, tuning);
-    let dew = tuning.choice(list, "glass") == "dew";
-    let snowy = tuning.choice(list, "glass") == "snow";
+    let dew = tuning.glass == "dew";
+    let snowy = tuning.glass == "snow";
     let rainy = !dew && !snowy;
-    let aquarium = tuning.choice(list, "behind") == "aquarium";
+    let aquarium = tuning.behind == "aquarium";
     let knobs = Knobs {
-        stroke_width: tuning.number(list, "strokeWidth"),
-        write_speed: tuning.number(list, "writeSpeed").max(0.4),
-        refog: f64::from(tuning.number(list, "refog")).max(0.5),
-        rain_hit: if rainy && !static_mode { tuning.number(list, "rainHit") * smart.rain_strength } else { 0.0 },
-        rain_big: if rainy { tuning.number(list, "rainBig") * smart.rain_strength } else { 0.0 },
-        ice: tuning.choice(list, "glass") == "snow",
+        stroke_width: tuning.stroke_width,
+        write_speed: tuning.write_speed.max(0.4),
+        refog: f64::from(tuning.refog).max(0.5),
+        rain_hit: if rainy && !static_mode { tuning.rain_hit * smart.rain_strength } else { 0.0 },
+        rain_big: if rainy { tuning.rain_big * smart.rain_strength } else { 0.0 },
+        ice: snowy,
         ice_scale: height / 1000.0,
         water: !rainy,
     };
@@ -201,18 +139,19 @@ pub(super) fn frame_in(frame: FrameIn<'_>, paint: &mut place::Paint) -> Pass {
             }
         }
     }
-    let colors = palette(theme);
-    let beat = motion.step(smart, time, [width, height], tuning, &colors);
+    let day_street = daylight && !see_through && tuning.behind == "night";
+    let colors = palette(theme, day_street);
+    let beat = motion.step(smart, time, [width, height], tuning, &colors, paused);
     beat.drops.apply(&mut drops);
     let aspect = width / height;
     let (jelly, jelly_c) = if let Some(jelly) = beat.jelly {
         jelly
     } else if aquarium {
-        super::aquarium::jellies(time, aspect, tuning.number(list, "jellySize"), &colors)
+        super::aquarium::jellies(time, aspect, tuning.jelly_size, &colors)
     } else {
         ([[0.0; 4]; 24], [[0.0; 4]; 24])
     };
-    let spot_x = tuning.number(list, "spotX");
+    let spot_x = tuning.spot_x;
     let pad = |rgb: [f32; 3]| [rgb[0], rgb[1], rgb[2], 0.0];
     let [sx, sy, sr, si] = drive.spot;
     Pass {
@@ -220,10 +159,10 @@ pub(super) fn frame_in(frame: FrameIn<'_>, paint: &mut place::Paint) -> Pass {
             resolution: [width, height],
             mask_size: mask_size(width * render_scale, height * render_scale).map(|v| v as f32),
             time: time as f32,
-            bus: tuning.number(list, "busSpeed"),
-            neon: tuning.number(list, "neon"),
-            mist: tuning.number(list, "mist"),
-            spot_i: if tuning.member(list, "scenery", "spot") { si * tuning.number(list, "spot") } else { 0.0 },
+            bus: tuning.bus_speed,
+            neon: tuning.neon,
+            mist: tuning.mist,
+            spot_i: if tuning.show_spot { si * tuning.spot } else { 0.0 },
             spot_r: (sr / height * 0.75).max(0.02) * beat.spot_scale,
             scale: 1.0,
             encode: 0.0,
@@ -231,10 +170,10 @@ pub(super) fn frame_in(frame: FrameIn<'_>, paint: &mut place::Paint) -> Pass {
             spot_src: [spot_x * aspect, (1.0 - spot_x) * aspect],
             sky0: {
                 let mut color = pad(colors.sky0);
-                color[3] = if aquarium || static_mode { 0.0 } else { tuning.number(list, "bump") };
+                color[3] = if aquarium || static_mode { 0.0 } else { tuning.bump };
                 color
             },
-            sky1: pad(colors.sky1),
+            sky1: [colors.sky1[0], colors.sky1[1], colors.sky1[2], f32::from(day_street)],
             la: pad(colors.la),
             lb: pad(colors.lb),
             lc: pad(colors.lc),
@@ -243,33 +182,32 @@ pub(super) fn frame_in(frame: FrameIn<'_>, paint: &mut place::Paint) -> Pass {
             environment: [
                 f32::from(aquarium),
                 if snowy { 2.0 } else { f32::from(dew) },
-                super::tuning::scenery(tuning) as f32,
-                f32::from(see_through || tuning.choice(list, "behind") == "backdrop"),
+                tuning.scenery() as f32,
+                f32::from(see_through || tuning.behind == "backdrop"),
             ],
-            water: [tuning.number(list, "dew"), tuning.number(list, "dewSize"), tuning.number(list, "dewGlint"), 0.0],
+            water: [tuning.dew, tuning.dew_size, tuning.dew_glint, 0.0],
             mist_tint: if daylight { [0.86, 0.89, 0.92, 0.0] } else { [0.07, 0.08, 0.1, 0.0] },
             jelly,
             jelly_c,
             bursts: beat.bursts,
             sway: beat.sway,
             aqua: [
-                tuning.number(list, "jellies").round(),
-                tuning.number(list, "bubbles"),
+                tuning.jellies.round(),
+                tuning.bubbles,
                 beat.burst_count,
                 beat.beat_rows,
             ],
             aqua_motion: [beat.weed_idle, 0.0, 0.0, 0.0],
             snow: [
-                tuning.number(list, "snow"),
-                tuning.number(list, "snowSize"),
-                tuning.number(list, "snowMelt"),
-                tuning.number(list, "hold"),
+                tuning.snow,
+                tuning.snow_size,
+                tuning.snow_melt,
+                tuning.hold,
             ],
             motion: [beat.drops.shift[0] / width, beat.drops.shift[1] / height, f32::from(beat.drops.driven), 0.0],
         },
         segments,
         drops,
-        publish_blur,
         elapsed: elapsed.clamp(0.0, 0.1),
         knobs,
         ice,
@@ -364,9 +302,6 @@ pub struct Renderer {
     environment_frame: u64,
     encode: bool,
     bounds: [f32; 4],
-    device: wgpu::Device,
-    queue: wgpu::Queue,
-    format: wgpu::TextureFormat,
 }
 
 impl Renderer {
@@ -521,9 +456,6 @@ impl Renderer {
             environment_frame: 0,
             encode: format.is_srgb(),
             bounds: [0.0; 4],
-            device: device.clone(),
-            queue: queue.clone(),
-            format,
         }
     }
 
@@ -713,9 +645,6 @@ impl Renderer {
             self.particles.render(encoder, target, self.bounds, clip);
         }
     }
-
-    /// The same window pass, into the glass blur's quarter-resolution picture.
-    fn paint_blur(&self, _encoder: &mut wgpu::CommandEncoder, _window: [f32; 2]) {}
 
     fn instanced(
         &self,

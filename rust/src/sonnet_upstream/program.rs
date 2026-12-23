@@ -1,6 +1,6 @@
 // Verbatim port of official Folia `VisualizerSonnet-JLIbaZcW.js` program/paragraph/shot planner.
 
-use crate::lyrics::{DemoSong, ParagraphMood};
+use crate::lyrics::{LyricSong, ParagraphMood};
 use super::motion::{ShotKind, hash_str};
 
 #[derive(Clone, Debug)]
@@ -25,7 +25,6 @@ pub struct Segment {
 pub struct ProgramLine {
     pub source_index: usize,
     pub start_time: f32,
-    pub end_time: f32,
     pub render_end_time: f32,
     pub full_text: String,
     pub is_chorus: bool,
@@ -36,7 +35,6 @@ pub struct ProgramLine {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ParagraphKind {
     Chorus,
-    Break,
     Outro,
     Breath,
     Lift,
@@ -67,20 +65,12 @@ pub struct ShotCamera {
 }
 
 #[derive(Clone, Debug)]
-pub struct Cue {
-    pub at: f32,
-    pub duration: f32,
-    pub is_accent: bool,
-}
-
-#[derive(Clone, Debug)]
 pub struct Shot {
     pub id: String,
     pub kind: ShotKind,
     pub start_time: f32,
     pub end_time: f32,
     pub line_indices: Vec<usize>,
-    pub cues: Vec<Cue>,
     pub camera: ShotCamera,
 }
 
@@ -96,7 +86,6 @@ pub struct Paragraph {
     pub id: String,
     pub kind: ParagraphKind,
     pub start_time: f32,
-    pub end_time: f32,
     pub lines: Vec<ProgramLine>,
     pub shots: Vec<Shot>,
     pub transition_out: Option<TransitionOut>,
@@ -119,125 +108,54 @@ fn pick_non_repeating<T: Copy + PartialEq>(pool: &[T], key: &str, prev: Option<T
     pool[base]
 }
 
-fn is_cjk_char(c: char) -> bool {
-    let u = c as u32;
-    (0x4E00..=0x9FFF).contains(&u)
-        || (0x3040..=0x30FF).contains(&u)
-        || (0x3400..=0x4DBF).contains(&u)
-        || (0xAC00..=0xD7AF).contains(&u)
-}
+/// Default word segmentation and lossless timing from Folia's sonnetSemantic.ts.
+/// The pinned folia-lyrics port implements the full-line grapheme timeline and ICU word
+/// boundaries. Work in grapheme indices first; convert display offsets to JS UTF-16 units.
+fn build_segments(line: &folia_core::Line) -> Vec<Segment> {
+    let ranges = folia_lyrics::graphemes(&line.text);
+    let timeline = folia_lyrics::grapheme_timeline(line);
+    let mut offsets = Vec::with_capacity(ranges.len() + 1);
+    offsets.push(0);
+    for range in &ranges {
+        offsets.push(offsets.last().copied().unwrap() + line.text[range.clone()].encode_utf16().count());
+    }
 
-fn is_word_like_str(s: &str) -> bool {
-    s.chars().any(|c| c.is_alphanumeric() || is_cjk_char(c))
-}
-
-/// Official `se(line)` word/character segmentation:
-/// CJK characters become individual timed segments (matching `Intl.Segmenter` + karaoke per-char timing
-/// in official Sonnet PV typography), while Latin/numeric tokens stay grouped as whole words (`QQ`, `NaYo`).
-fn build_segments(line: &crate::lyrics::LyricLine) -> Vec<Segment> {
-    // Flatten all timed chars from line.segments
-    let mut flat_chars: Vec<(char, f32, f32)> = Vec::new();
-    for seg in &line.segments {
-        if !seg.chars.is_empty() {
-            for ch in &seg.chars {
-                if let Some(c) = ch.ch.chars().next() {
-                    flat_chars.push((c, ch.start, ch.end.max(ch.start + 0.05)));
-                }
-            }
+    let mut spans = folia_lyrics::word_spans(&line.text);
+    // Word boundaries and grapheme boundaries come from independent ICU passes.
+    // If they disagree, fall back to whole-line graphemes, never an out-of-range slice.
+    if spans.last().map_or(0, |s| s.end) != ranges.len()
+        || spans.iter().any(|s| s.end <= s.start || s.end > ranges.len())
+        || spans.first().is_some_and(|s| s.start != 0)
+        || spans.windows(2).any(|w| w[0].end != w[1].start)
+    {
+        spans = ranges.iter().enumerate().map(|(i,r)| folia_lyrics::WordSpan {
+            start: i, end: i + 1, blank: !line.text[r.clone()].chars().any(char::is_alphanumeric),
+        }).collect();
+    }
+    let mut segments: Vec<Segment> = Vec::new();
+    for span in spans {
+        let group = &ranges[span.start..span.end];
+        let text = &line.text[group[0].start..group.last().unwrap().end];
+        let graphemes: Vec<_> = group.iter().zip(&timeline[span.start..span.end]).map(|(r, t)| Grapheme {
+            ch: line.text[r.clone()].to_owned(), start_time: t.start as f32, end_time: t.end as f32,
+        }).collect();
+        let start_time = graphemes.first().unwrap().start_time;
+        let end_time = graphemes.last().unwrap().end_time;
+        // A whitespace run is its own part (layout later filters it); nonword
+        // punctuation/symbols stick to the preceding part without changing any onsets.
+        if span.blank && !text.trim().is_empty() && let Some(prev) = segments.last_mut() {
+            prev.text.push_str(text);
+            prev.end_offset = offsets[span.end];
+            prev.end_time = prev.end_time.max(end_time);
+            prev.graphemes.extend(graphemes);
         } else {
-            let cs: Vec<char> = seg.text.chars().collect();
-            let n = cs.len().max(1) as f32;
-            let dur = (seg.end - seg.start).max(0.12);
-            for (i, c) in cs.into_iter().enumerate() {
-                flat_chars.push((c, seg.start + dur * (i as f32) / n, seg.start + dur * ((i + 1) as f32) / n));
-            }
-        }
-    }
-    if flat_chars.is_empty() && !line.full_text.trim().is_empty() {
-        let cs: Vec<char> = line.full_text.trim().chars().collect();
-        let n = cs.len().max(1) as f32;
-        let dur = (line.end - line.start).max(0.2);
-        for (i, c) in cs.into_iter().enumerate() {
-            flat_chars.push((c, line.start + dur * (i as f32) / n, line.start + dur * ((i + 1) as f32) / n));
-        }
-    }
-
-    let mut segs: Vec<Segment> = Vec::new();
-    let mut offset = 0usize;
-    let mut i = 0usize;
-    while i < flat_chars.len() {
-        let (c, st, en) = flat_chars[i];
-        if c.is_whitespace() {
-            offset += c.len_utf8();
-            i += 1;
-            continue;
-        }
-        if is_cjk_char(c) {
-            let s = c.to_string();
-            let len = s.len();
-            segs.push(Segment {
-                text: s.clone(),
-                start_offset: offset,
-                end_offset: offset + len,
-                start_time: st,
-                end_time: en.max(st + 0.06),
-                is_word_like: true,
-                graphemes: vec![Grapheme { ch: s, start_time: st, end_time: en }],
+            segments.push(Segment {
+                text: text.to_owned(), start_offset: offsets[span.start], end_offset: offsets[span.end],
+                start_time, end_time, is_word_like: !span.blank, graphemes,
             });
-            offset += len;
-            i += 1;
-        } else if c.is_alphanumeric() || c == '\'' || c == '-' {
-            let start_off = offset;
-            let mut text = String::new();
-            let mut graphemes = Vec::new();
-            let first_t = st;
-            let mut last_t = en;
-            while i < flat_chars.len() {
-                let (cc, cst, cen) = flat_chars[i];
-                if cc.is_alphanumeric() || cc == '\'' || cc == '-' {
-                    text.push(cc);
-                    graphemes.push(Grapheme { ch: cc.to_string(), start_time: cst, end_time: cen });
-                    last_t = last_t.max(cen);
-                    offset += cc.len_utf8();
-                    i += 1;
-                } else {
-                    break;
-                }
-            }
-            segs.push(Segment {
-                text,
-                start_offset: start_off,
-                end_offset: offset,
-                start_time: first_t,
-                end_time: last_t.max(first_t + 0.06),
-                is_word_like: true,
-                graphemes,
-            });
-        } else {
-            // Punctuation: attach to previous segment if present (official se() behavior)
-            let s = c.to_string();
-            let len = s.len();
-            if let Some(prev) = segs.last_mut() {
-                prev.text.push(c);
-                prev.end_offset += len;
-                prev.end_time = prev.end_time.max(en);
-                prev.graphemes.push(Grapheme { ch: s, start_time: st, end_time: en });
-            } else {
-                segs.push(Segment {
-                    text: s.clone(),
-                    start_offset: offset,
-                    end_offset: offset + len,
-                    start_time: st,
-                    end_time: en.max(st + 0.06),
-                    is_word_like: false,
-                    graphemes: vec![Grapheme { ch: s, start_time: st, end_time: en }],
-                });
-            }
-            offset += len;
-            i += 1;
         }
     }
-    segs
+    segments
 }
 
 fn split_oversized_draft(lines: Vec<ProgramLine>) -> Vec<Vec<ProgramLine>> {
@@ -318,8 +236,12 @@ fn group_lines_into_shots(lines: &[ProgramLine]) -> Vec<Vec<ProgramLine>> {
     shots
 }
 
+pub fn compile_song(song: &LyricSong) -> Program {
+    build_program(song, song.sonnet_seed.as_deref().unwrap_or("sonnet"))
+}
+
 /// Official `ue(lines, seed)` program builder
-pub fn build_program(song: &DemoSong, seed: &str) -> Program {
+pub fn build_program(song: &LyricSong, seed: &str) -> Program {
     if song.lines.is_empty() {
         return Program { seed: seed.to_string(), paragraphs: Vec::new() };
     }
@@ -330,12 +252,11 @@ pub fn build_program(song: &DemoSong, seed: &str) -> Program {
         prog_lines.push(ProgramLine {
             source_index: idx,
             start_time: line.start,
-            end_time: line.end.max(line.start + 0.12),
             render_end_time: render_end,
             full_text: line.full_text.clone(),
             is_chorus: matches!(line.mood, ParagraphMood::Chorus),
             mood: line.mood,
-            segments: build_segments(line),
+            segments: build_segments(&song.source.lines[idx]),
         });
     }
 
@@ -415,29 +336,12 @@ pub fn build_program(song: &DemoSong, seed: &str) -> Program {
                 rotation: (((d >> 24) & 255) as f32 / 255.0 - 0.5) * 0.08,
             };
 
-            let all_segs: Vec<&Segment> = s_lines
-                .iter()
-                .flat_map(|l| l.segments.iter())
-                .filter(|s| !s.text.is_empty())
-                .collect();
-            let seg_len = all_segs.len();
-            let cues = all_segs
-                .iter()
-                .enumerate()
-                .map(|(i, s)| Cue {
-                    at: s.start_time,
-                    duration: (s.end_time - s.start_time).max(0.08),
-                    is_accent: i + 1 == seg_len,
-                })
-                .collect();
-
             shots.push(Shot {
                 id: format!("p{p_idx}-s{s_idx}"),
                 kind,
                 start_time: s_lines[0].start_time,
                 end_time: s_lines.last().unwrap().render_end_time,
                 line_indices: s_lines.iter().map(|l| l.source_index).collect(),
-                cues,
                 camera,
             });
         }
@@ -463,7 +367,6 @@ pub fn build_program(song: &DemoSong, seed: &str) -> Program {
             id: format!("sonnet-p{p_idx}"),
             kind: p_kind,
             start_time: p_start,
-            end_time: p_end,
             lines: p_lines.clone(),
             shots,
             transition_out,
@@ -480,4 +383,52 @@ pub fn active_paragraph_index(program: &Program, t: f32) -> usize {
         }
     }
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lyrics::build_song_from_lrc;
+
+    #[test]
+    fn shot_seed_and_camera_match_web_utf16_vectors() {
+        // Captured from the pinned JS hash + camera formula (folia-major 20381e2).
+        assert_eq!(hash_str("春天:0:0:小路上的雨"), 2_248_364_357);
+        assert_eq!(hash_str("track:0:0:hello"), 2_850_844_810);
+        assert_eq!(hash_str("👩‍💻"), 3_160_425_882);
+        let song = build_song_from_lrc(r#"{"lines":[{"t":0,"d":5000,"x":"小路上的雨"}]}"#, 6000).unwrap();
+        assert_eq!(compile_song(&song).seed, "sonnet");
+        let seeded = build_song_from_lrc(r#"{"sonnetSeed":"春天","lines":[{"t":0,"d":5000,"x":"小路上的雨"}]}"#, 6000).unwrap();
+        let program = compile_song(&seeded);
+        assert_eq!(program.seed, "春天");
+        let shot = &program.paragraphs[0].shots[0];
+        assert_eq!(shot.kind, ShotKind::TypeImpact);
+        assert_eq!(hash_str("春天:0:0:camera"), 1_055_423_220);
+        let c = shot.camera;
+        for (actual, js) in [(c.x, 0.0822352941), (c.y, -0.0030196078),
+            (c.zoom, 1.4565490196), (c.rotation, -0.0205490196)] {
+            assert!((actual - js).abs() < 1e-6, "{actual} != {js}");
+        }
+    }
+
+    #[test]
+    fn full_line_clusters_and_offsets_preserve_independently_timed_words() {
+        // "Hello" is one display word, but its two parser words are sung far apart.
+        // Spaces and trailing punctuation are displayed although absent from timed words.
+        let input = r#"{"wordTimed":true,"lines":[{"t":0,"d":2400,"x":"Hello é👨‍👩‍👧‍👦!",
+            "w":[{"t":100,"d":100,"x":"He"},{"t":900,"d":300,"x":"llo"},
+                 {"t":1500,"d":100,"x":"é"},{"t":1800,"d":200,"x":"👨‍👩‍👧‍👦"}]}]}"#;
+        let song = build_song_from_lrc(input, 3000).unwrap();
+        let words = &song.source.lines[0].words;
+        assert_eq!(words.len(), 4);
+        let parts = build_segments(&song.source.lines[0]);
+        assert_eq!(parts.iter().map(|s| s.text.as_str()).collect::<String>(), song.lines[0].full_text);
+        assert_eq!(parts.last().unwrap().end_offset, 20); // JS UTF-16, not bytes or code points
+        for pair in parts.windows(2) { assert_eq!(pair[0].end_offset, pair[1].start_offset); }
+        let got: Vec<_> = parts.iter().flat_map(|p| &p.graphemes)
+            .map(|g| (g.ch.as_str(), (g.start_time*1000.).round() as i32, (g.end_time*1000.).round() as i32))
+            .collect();
+        assert_eq!(got, [("H",100,150),("e",150,200),("l",900,1000),("l",1000,1100),
+            ("o",1100,1200),(" ",1500,1500),("é",1500,1600),("👨‍👩‍👧‍👦",1800,2000),("!",2000,2000)]);
+    }
 }

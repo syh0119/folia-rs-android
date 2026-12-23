@@ -1,6 +1,6 @@
 // Minimal compatibility shims replacing iced geometry/font types for native Android wgpu.
 
-use super::core::{AudioFrame, Lyrics, Theme};
+use super::core::{Lyrics, Theme};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Size {
@@ -22,47 +22,15 @@ pub struct Rectangle<T = f32> {
     pub height: T,
 }
 
-pub mod font {
-    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-    pub enum Weight {
-        Thin,
-        ExtraLight,
-        Light,
-        #[default]
-        Normal,
-        Medium,
-        Semibold,
-        Bold,
-        ExtraBold,
-        Black,
-    }
-
-    impl Weight {
-        pub fn to_cosmic(self) -> cosmic_text::Weight {
-            match self {
-                Self::Thin => cosmic_text::Weight::THIN,
-                Self::ExtraLight => cosmic_text::Weight::EXTRA_LIGHT,
-                Self::Light => cosmic_text::Weight::LIGHT,
-                Self::Normal => cosmic_text::Weight::NORMAL,
-                Self::Medium => cosmic_text::Weight::MEDIUM,
-                Self::Semibold => cosmic_text::Weight::SEMIBOLD,
-                Self::Bold => cosmic_text::Weight::BOLD,
-                Self::ExtraBold => cosmic_text::Weight::EXTRA_BOLD,
-                Self::Black => cosmic_text::Weight::BLACK,
-            }
-        }
-    }
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Font {
-    pub weight: font::Weight,
+    pub weight: cosmic_text::Weight,
     pub serif: bool,
 }
 
 impl Font {
     pub const DEFAULT: Self = Self {
-        weight: font::Weight::Normal,
+        weight: cosmic_text::Weight::NORMAL,
         serif: true,
     };
 }
@@ -74,27 +42,25 @@ impl Default for Font {
 }
 
 #[derive(Clone, Copy, Debug, Default)]
-pub struct Typography;
+pub struct Typography {
+    pub serif: bool,
+    pub bold: bool,
+}
 
 impl Typography {
     pub fn fingerprint(&self) -> u64 {
-        0x5011_E701
+        (u64::from(self.serif) << 1) | u64::from(self.bold)
     }
 
     pub fn font(&self, base: Font) -> Font {
-        base
+        Font { serif: self.serif,
+            weight: if self.bold { cosmic_text::Weight((base.weight.0 + 100).min(900)) } else { base.weight } }
     }
 }
 
 pub struct Scene<'a> {
     pub lyrics: &'a Lyrics,
     pub time: f64,
-    pub seed: &'a str,
     pub theme: &'a Theme,
-    pub audio: AudioFrame,
     pub typography: Typography,
-    pub static_mode: bool,
 }
-
-#[inline]
-pub fn release_source(_view: &wgpu::TextureView) {}

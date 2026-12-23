@@ -27,6 +27,8 @@ pub struct Tuning {
     pub render_quality: Quality,
 }
 
+// Android defaults to Full. Keep the upstream scale and octave presets together.
+#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Quality {
     Full,

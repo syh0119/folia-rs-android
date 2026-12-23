@@ -189,8 +189,11 @@ fn building(q: vec2<f32>, b: f32, t: f32, layer: f32) -> vec4<f32> {
         if cov <= 0.0 { continue; }
         var fac = mix(u.sky0.xyz, vec3<f32>(0.015, 0.018, 0.025), 0.55) * (0.7 + 0.6 * h1(n + 8.0));
         let low = pow(clamp((q.y - roof) / max(base - roof, 0.001), 0.0, 1.0), 2.5);
-        fac = fac + mix(SODIUM, u.la.xyz, 0.5) * 0.1 * low;
+        fac = fac + mix(SODIUM, u.la.xyz, 0.5) * 0.1 * low * (1.0 - 0.75 * u.sky1.w);
         fac = fac + mix(u.sky1.xyz, u.lb.xyz, 0.3) * 0.12 * smoothstep(0.003 + aa, 0.0, lx) * body;
+        if u.sky1.w > 0.5 {
+            fac = mix(fac, mix(u.sky0.rgb, u.sky1.rgb, 0.45) * (0.78 + 0.2 * h1(n + 8.0)), 0.85);
+        }
         let fh = mix(0.0075, 0.012, near);
         let wc = mix(0.0055, 0.0085, near);
         let g = vec2<f32>((lx - wc * 0.6) / wc, (q.y - roof - fh * 0.8) / fh);
@@ -202,7 +205,7 @@ fn building(q: vec2<f32>, b: f32, t: f32, layer: f32) -> vec4<f32> {
         let inside = smoothstep(-aa, aa, lx - wc * 0.6) * smoothstep(-aa, aa, w - wc * 0.6 - lx) * smoothstep(-aa, aa, q.y - roof - fh * 0.8) * smoothstep(-aa, aa, base - fh - q.y);
         let pane = smoothstep(0.32, 0.22, abs(f.x - 0.5)) * smoothstep(0.3, 0.2, abs(f.y - 0.5));
         let blur_mix = clamp(b / (wc * 0.8), 0.0, 1.0);
-        let win = mix(pane * on, 0.3 * dens * 0.82, blur_mix) * inside * max(body, up);
+        let win = mix(pane * on, 0.3 * dens * 0.82, blur_mix) * inside * max(body, up) * mix(1.0, 0.3, u.sky1.w);
         let hc = hash(id + vec2<f32>(n * 1.3, 0.0));
         var wcol = vec3<f32>(1.0, 0.78, 0.5);
         if hc >= 0.5 && hc < 0.8 { wcol = vec3<f32>(0.78, 0.88, 1.0); }
@@ -299,21 +302,24 @@ fn scenery_on(bit: u32) -> bool { return (u32(u.environment.z) & bit) != 0u; }
 fn scene(q: vec2<f32>, b: f32) -> vec3<f32> {
     if u.environment.x > 0.5 { return aquarium_scene(q, b); }
     let t = u.time * u.bus;
+    let day = u.sky1.w;
+    let day_dim = mix(1.0, 0.22, day);
+    let neon_amount = u.neon * (1.0 - day);
     var col = mix(u.sky0.xyz, u.sky1.xyz, smoothstep(0.0, HZ, q.y));
-    col = col + mix(u.la.xyz, SODIUM, 0.4) * 0.14 * exp(-abs(q.y - HZ + 0.12) * 6.0);
+    col = col + mix(u.la.xyz, SODIUM, 0.4) * 0.14 * exp(-abs(q.y - HZ + 0.12) * 6.0) * (1.0 - day);
     if scenery_on(1u) { col = buildings_over(col, q, b, t); }
     if scenery_on(2u) {
-        col = col + (neon(q, b, t) + u.la.xyz * 0.12 * exp(-abs(q.y - HZ + 0.1) * 5.0)) * u.neon;
-        col = col + lamps(q, b, t);
+        col = col + (neon(q, b, t) + u.la.xyz * 0.12 * exp(-abs(q.y - HZ + 0.1) * 5.0)) * neon_amount;
+        col = col + lamps(q, b, t) * day_dim;
     }
     let aa = max(b, 0.0015);
     let road = select(0.0, smoothstep(ROAD - aa, ROAD + aa, q.y), scenery_on(8u));
     col = mix(col, u.sky0.xyz * 0.5, road * 0.85);
     if road > 0.0 && scenery_on(2u) {
         let qr = vec2<f32>(q.x, ROAD - (q.y - ROAD) * 0.55);
-        col = col + lamps(qr, b + 0.012, t) * road * 0.35;
+        col = col + lamps(qr, b + 0.012, t) * road * 0.35 * day_dim;
         let qn = vec2<f32>(q.x, HZ - (q.y - ROAD) * 0.22);
-        col = col + neon(qn, b + 0.008, t) * road * 0.45 * u.neon;
+        col = col + neon(qn, b + 0.008, t) * road * 0.45 * neon_amount;
     }
     for (var lane: i32 = 0; lane < 2; lane = lane + 1) {
         if !scenery_on(4u) { break; }
@@ -322,7 +328,7 @@ fn scene(q: vec2<f32>, b: f32) -> vec3<f32> {
         let ww = 0.9;
         let xc = q.x + t * sp;
         let cc = floor(xc / ww);
-        let lc = select(vec3<f32>(1.0, 0.18, 0.12), vec3<f32>(1.0, 0.95, 0.85), lane == 1);
+        let lc = select(vec3<f32>(1.0, 0.18, 0.12), vec3<f32>(1.0, 0.95, 0.85), lane == 1) * mix(1.0, 0.6, day);
         let hd = abs(q.y - ly) < reach(0.004, b);
         let rf = road > 0.0 && abs((q.y - ly) * 3.0 - 0.03) < reach(0.02, b * 2.0);
         if !hd && !rf { continue; }
@@ -348,7 +354,7 @@ fn scene(q: vec2<f32>, b: f32) -> vec3<f32> {
     let seg = fract(r.x * (1.5 + hr) - u.time * (2.5 + hr * 2.0) * (1.0 + 0.4 * u.bus) + hr * 10.0);
     let line = smoothstep(0.0012 + b, 0.0, abs(fract(r.y / 0.007) - 0.5) * 0.007) * smoothstep(0.0, 0.1, seg) * smoothstep(0.3, 0.1, seg);
     // The rain shows only where the spotlights light it.
-    let beam = spot_beam(q, b);
+    let beam = spot_beam(q, b) * day_dim;
     col = col + u.la.xyz * beam;
     if scenery_on(16u) { col = col + mix(u.la.xyz, vec3<f32>(1.0, 1.0, 1.0), 0.5) * line * beam * 1.6 * step(0.3, hr) * (1.0 - clamp(b * 40.0, 0.0, 1.0)); }
     return col;

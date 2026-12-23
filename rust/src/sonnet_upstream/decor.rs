@@ -662,7 +662,8 @@ pub fn emit_word_bg_shape(
     if placement.role == Role::Decoration {
         return;
     }
-    let seed: u32 = seg_text.chars().map(|c| c as u32).sum::<u32>() + (placement.segment_index as u32) * 13;
+    let seed = seg_text.encode_utf16().fold((placement.segment_index as u32).wrapping_mul(13),
+        |n, unit| n.wrapping_add(u32::from(unit)));
     let is_ch = is_chorus || (seed % 100) < 35;
     let thresh = if is_ch { 26 } else { 15 };
     if (seed % 100) >= thresh {

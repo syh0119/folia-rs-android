@@ -292,12 +292,29 @@ impl UpstreamBackgroundsEngine {
         dt: f32,
         audio: &AudioFrame,
         paused: bool,
+        daylight: bool,
     ) {
         if mode == BgMode::Off || width == 0 || height == 0 {
             return;
         }
         self.elapsed += f64::from(dt);
-        let driven = self.motion.drive(audio, paused, self.elapsed * 1000.0, false);
+        // A zero step is an explicitly frozen compositor frame. Avoid advancing
+        // the motion integrator even on the first frame of a paused track.
+        let driven = if paused && dt == 0.0 { self.motion.snapshot() }
+            else { self.motion.drive(audio, paused, self.elapsed * 1000.0, false) };
+        let light = crate::lumiere_upstream::core::Theme::DAYLIGHT;
+        let rgba = |c: crate::lumiere_upstream::core::Rgb| {
+            [c.r as f32 / 255.0, c.g as f32 / 255.0, c.b as f32 / 255.0, 1.0]
+        };
+        let bg = if daylight { rgba(light.background) } else { [0.035, 0.035, 0.045, 1.0] };
+        let primary = if daylight { rgba(light.primary) } else { [0.95, 0.95, 0.96, 1.0] };
+        // Daylight follows upstream Latent's cover-theme color resolution.
+        let day_primary = if self.has_cover { self.cover_palette[0] } else { rgba(light.secondary) };
+        let day_secondary = if self.has_cover { self.cover_palette[1] } else { primary };
+        let day_mesh = [day_primary, day_secondary,
+            if self.has_cover { self.cover_palette[2] } else { day_primary },
+            if self.has_cover { self.cover_palette[3] } else { day_secondary },
+            bg, rgba(light.accent)];
         let w = width as f32;
         let h = height as f32;
 
@@ -321,10 +338,10 @@ impl UpstreamBackgroundsEngine {
             _pad1: 0.0,
             _pad2: 0.0,
             _pad3: 0.0,
-            dither_back: [0.035, 0.035, 0.045, 1.0],
-            dither_front: [0.85, 0.78, 0.96, 1.0],
-            overlay_color: [0.035, 0.035, 0.045, 1.0],
-            mesh: self.cover_palette,
+            dither_back: bg,
+            dither_front: if daylight { day_primary } else { [0.85, 0.78, 0.96, 1.0] },
+            overlay_color: bg,
+            mesh: if daylight { day_mesh } else { self.cover_palette },
         };
 
         match mode {
@@ -351,9 +368,8 @@ impl UpstreamBackgroundsEngine {
                 let mu = MonetUniforms {
                     size: [w, h, cw as f32, ch as f32],
                     drift: [dx, dy, sc, 0.74],
-                    background: [0.035, 0.035, 0.045, 1.0],
-                    primary: [0.95, 0.95, 0.96, 1.0],
-                    accent: self.cover_palette[3],
+                    background: bg, primary,
+                    accent: if daylight { rgba(light.accent) } else { self.cover_palette[3] },
                     placement: [0.0, 0.0, 0.0, f32::from(self.has_cover)],
                 };
                 queue.write_buffer(&self.monet_buf, 0, bytemuck::bytes_of(&mu));

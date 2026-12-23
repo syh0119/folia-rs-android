@@ -137,22 +137,16 @@ impl PlaybackClock {
         }
     }
 
-    /// Advance by clamped `dt` seconds. While playing in normal mode, `song_time` is strictly
+    /// Advance by clamped `dt` seconds. While playing, `song_time` is strictly
     /// non-decreasing (never steps backwards even when `clock_error < 0`).
     pub fn advance(
         &mut self,
         dt: f32,
         duration: f32,
-        is_live_line: bool,
-        use_pcm: bool,
         paused: bool,
     ) -> f32 {
         let dt = dt.clamp(0.0, 0.05);
         if paused {
-            return self.song_time;
-        }
-        if is_live_line {
-            self.song_time = (self.song_time + dt).min(3.75);
             return self.song_time;
         }
         let raw_corr = if self.clock_error.abs() > Self::DEADBAND_SEC {
@@ -165,11 +159,7 @@ impl PlaybackClock {
         self.clock_error -= corr;
         let step = (dt + corr).max(0.0);
         let next = self.song_time + step;
-        self.song_time = if use_pcm {
-            next.min(duration.max(0.5))
-        } else {
-            next % duration.max(0.5)
-        };
+        self.song_time = next.min(duration.max(0.5));
         self.song_time
     }
 }
@@ -179,8 +169,8 @@ mod tests {
     use super::*;
     use crate::backgrounds_upstream::motion::Motion as BgMotion;
     use crate::fonts::GlyphAtlas;
-    use crate::layout_extra::build_classic_frame;
-    use crate::lyrics::build_demo_song;
+    use crate::classic::build_classic_frame;
+    use crate::lyrics::build_song_from_lrc;
     use crate::modes::MotionOptions;
     use crate::sonnet_upstream::motion::{ShotKind, camera_breath, shot_camera_motion};
 
@@ -243,7 +233,7 @@ mod tests {
                 let snapped = clock.sync(host_pos, dur, true);
                 assert!(!snapped, "frame {frame}: routine 90ms jitter must not hard-snap");
             }
-            let t = clock.advance(dt, dur, false, true, false);
+            let t = clock.advance(dt, dur, false);
             assert!(
                 t >= prev_t - 1e-6,
                 "frame {frame}: clock snapped backwards ({t:.4} < {prev_t:.4})"
@@ -255,6 +245,16 @@ mod tests {
             );
             prev_t = t;
         }
+    }
+
+    #[test]
+    fn player_clock_stops_at_track_end_until_the_player_seeks() {
+        let mut clock = PlaybackClock::new(3.99);
+        for _ in 0..90 {
+            assert_eq!(clock.advance(0.02, 4., false), 4.);
+        }
+        assert!(clock.sync(0.0, 4., false));
+        assert_eq!(clock.advance(0.02, 4., true), 0.);
     }
 
     #[test]
@@ -292,8 +292,11 @@ mod tests {
     }
 
     #[test]
-    fn classic_style_120_frames_glyph_center_and_scale_stability() {
-        let song = build_demo_song();
+    fn classic_style_90_frames_glyph_center_and_scale_stability() {
+        let song = build_song_from_lrc(
+            r#"{"lines":[{"t":0,"d":5000,"x":"风","w":[{"t":0,"d":5000,"x":"风"}]}]}"#,
+            5000,
+        ).unwrap();
         let mut atlas = GlyphAtlas::new();
         let mut env = AudioEnvelope::default();
         let mut quads = Vec::with_capacity(512);
@@ -338,7 +341,8 @@ mod tests {
             }
             prev_bloom = Some(out.bloom_strength);
 
-            if !quads.is_empty() {
+            assert!(!quads.is_empty(), "missing glyphs at frame {frame}");
+            {
                 let n = quads.len() as f32;
                 let cx = quads.iter().map(|q| q.center[0]).sum::<f32>() / n;
                 let cy = quads.iter().map(|q| q.center[1]).sum::<f32>() / n;

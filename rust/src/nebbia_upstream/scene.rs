@@ -6,11 +6,9 @@ use std::sync::{Arc, Mutex};
 
 use crate::lumiere_upstream::core::Lyrics;
 
-use crate::nebbia_upstream::tuning_shim::Values;
-
 use super::ink::{self, Ink};
 use super::layout::{self, Song, Timing};
-use super::tuning::manifest;
+use super::tuning::Values;
 use super::{Rng, smooth};
 
 /// Edge beads per stroke, drips and end beads; the original `NEBBIA_FIXED`.
@@ -38,7 +36,6 @@ pub struct Drip {
 }
 
 pub struct Char {
-    pub ch: char,
     pub x: f32,
     pub y: f32,
     pub s: f32,
@@ -155,11 +152,9 @@ fn cache() -> &'static Mutex<Cached> {
 }
 
 fn build(song: &Song, width: f32, height: f32, tuning: &Values) -> Scene {
-    let list = manifest();
-    let warp = tuning.number(list, "warp");
-    let speed = f64::from(tuning.number(list, "writeSpeed")).max(0.4);
-    let appear: Vec<&str> =
-        ["write", "fade", "breath"].into_iter().filter(|option| tuning.member(list, "appear", option)).collect();
+    let warp = tuning.warp;
+    let speed = f64::from(tuning.write_speed).max(0.4);
+    let appear: Vec<&str> = tuning.appear.iter().filter_map(|&(name, enabled)| enabled.then_some(name)).collect();
     let timing = song.timing;
     let mut lines: Vec<Line> = song
         .spans
@@ -212,7 +207,6 @@ fn build(song: &Song, width: f32, height: f32, tuning: &Values) -> Scene {
 /// One character with its warped skeleton, edge beads, drips and end beads (the original `decorate`).
 fn decorate(laid: &layout::Laid, li: usize, i: usize, warp: f32) -> Char {
     let mut c = Char {
-        ch: laid.ch,
         x: laid.x,
         y: laid.y,
         s: laid.s,

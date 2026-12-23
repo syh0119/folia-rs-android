@@ -453,6 +453,13 @@ fn dash(mut pen: Pen, on: f32, off: f32) -> Pen {
     pen
 }
 
+pub(super) fn credits(aspect: f32, mesh: &mut Mesh) {
+    let mut rng = Rng(super::program::hash_text(2_166_136_261, "lumiere:credits"));
+    halo(aspect * 0.5, 0.03, 0.3, 0.55, 0.0, mesh);
+    frame(aspect, [0.16, 0.27, 0.84, 0.7], 0.1, 0.32, mesh);
+    sparks(aspect, 14, &mut rng, 0.3, None, mesh);
+}
+
 fn standard(aspect: f32, rng: &mut Rng, mesh: &mut Mesh) {
     halo(aspect * 0.5, 0.03, 0.3, 0.55, 0.0, mesh);
     frame(aspect, [0.07, 0.21, 0.93, 0.8], 0.1, 0.32, mesh);

@@ -1,8 +1,7 @@
 // Complete native Rust + wgpu port of official Folia `Sonnet` visualizer
 // (`VisualizerSonnet` + `sonnetMotion` + `sonnetDebug` layout/MG/decor + `createSonnetPixiRuntime` + `sonnetPostProcess`).
 
-#![allow(dead_code)]
-
+mod cluster;
 pub mod decor;
 pub mod gpu;
 pub mod layout;
@@ -12,7 +11,8 @@ pub mod program;
 use std::f32::consts::{FRAC_PI_2, TAU};
 
 use crate::fonts::{FontStyleKind, GlyphAtlas};
-use crate::lyrics::DemoSong;
+use crate::lyrics::LyricSong;
+use cluster::ClusterShape;
 use decor::{PrimInstance, Transform2D};
 use gpu::{PostUniforms, SonnetGpu};
 use layout::{PlacedGlyph, Placement, Role};
@@ -20,7 +20,7 @@ use motion::{
     ShotKind, camera_breath, clamp01, ease_in_out_sonnet, focus_weights, glyph_settle, hash_str,
     reveal_blend, shot_camera_motion, smooth_focus_point,
 };
-use program::{Program, TransitionKind, active_paragraph_index, build_program};
+use program::{Program, TransitionKind, active_paragraph_index};
 
 struct CachedShot {
     p_idx: usize,
@@ -102,14 +102,15 @@ impl UpstreamSonnetEngine {
         }
     }
 
-    fn sync_song(&mut self, song: &DemoSong) {
+    fn sync_song(&mut self, song: &LyricSong) {
         let key = song.revision;
         if key == self.song_key && !self.program.paragraphs.is_empty() {
             return;
         }
         self.song_key = key;
-        let seed = song.lines.first().map_or("sonnet", |l| l.full_text.as_str());
-        self.program = build_program(song, seed);
+        // VisualizerSonnet.tsx defaults to "sonnet" without a caller-supplied
+        // geometry seed. The Android library is not given the Web player's song ID.
+        self.program = program::compile_song(song);
         self.cached_shot = None;
     }
 
@@ -256,32 +257,27 @@ impl UpstreamSonnetEngine {
         if alpha <= 0.005 || text.trim().is_empty() {
             return;
         }
-        let chars: Vec<String> = text.chars().map(|c| c.to_string()).collect();
-        let mut advances = Vec::with_capacity(chars.len());
+        use unicode_segmentation::UnicodeSegmentation;
+        let mut advances = Vec::new();
         let mut total_w = 0.0f32;
-        for ch in &chars {
-            let ag = atlas.get_or_rasterize(ch, (font_px * scale_factor).clamp(16.0, 220.0), style);
-            let ratio = font_px / ag.bucket_px.max(1.0);
-            let adv = (ag.advance * ratio).max(font_px * 0.28) + letter_spacing;
-            advances.push((ag, adv));
+        for ch in text.graphemes(true) {
+            let shape = ClusterShape::new(atlas, ch, (font_px * scale_factor).clamp(16.0, 220.0), style);
+            let adv = (shape.advance_em() * font_px).max(font_px * 0.28) + letter_spacing;
+            advances.push((shape, adv));
             total_w += adv;
         }
         let mut cursor = -total_w * 0.5;
         let (cs, sn) = (rot.cos(), rot.sin());
-        for (ag, adv) in advances {
-            let ratio = font_px / ag.bucket_px.max(1.0);
+        for (shape, adv) in advances {
             let lx = cursor + adv * 0.5;
             cursor += adv;
-            if ag.width <= 0.5 || ag.height <= 0.5 {
-                continue;
-            }
-            instances.push(PrimInstance {
-                center: [cx + lx * cs, cy + lx * sn],
+            shape.draw(atlas, font_px, |ag, ratio, dx, dy| instances.push(PrimInstance {
+                center: [cx + (lx + dx) * cs - dy * sn, cy + (lx + dx) * sn + dy * cs],
                 half_size: [ag.width * ratio * 0.5, ag.height * ratio * 0.5],
                 uv_rect: [ag.u0, ag.v0, ag.u1, ag.v1],
                 color: [color[0], color[1], color[2], alpha],
                 params: [rot, 0.0, 0.0, 0.0],
-            });
+            }));
         }
     }
 
@@ -291,7 +287,7 @@ impl UpstreamSonnetEngine {
         &mut self,
         width: u32,
         height: u32,
-        song: &DemoSong,
+        song: &LyricSong,
         atlas: &mut GlyphAtlas,
         t: f32,
         dt: f32,
@@ -301,6 +297,7 @@ impl UpstreamSonnetEngine {
         self.elapsed += dt.clamp(0.0, 0.1);
         self.sync_song(song);
         self.instances.clear();
+        atlas.begin_classic_frame(); // release a full shared complex-glyph atlas between frames
 
         // Official CSS logical pixel coordinate space (matching browser host.clientWidth/Height & Nebbia scale_factor)
         let phys_w = width.max(64) as f32;
@@ -536,15 +533,14 @@ impl UpstreamSonnetEngine {
                 _ => FontStyleKind::SansBold,
             };
             let target_px = (g.font_px * gscale * shot_xf.scale * scale_factor).clamp(18.0, 220.0);
-            let ag = atlas.get_or_rasterize(&g.ch, target_px, style);
-            if ag.width <= 0.5 || ag.height <= 0.5 {
-                continue;
-            }
-            let ratio = (g.font_px * gscale * shot_xf.scale) / ag.bucket_px.max(1.0);
+            let shape = ClusterShape::new(atlas, &g.ch, target_px, style);
+            let (cx, cy) = shot_xf.apply(gx, gy);
+            let world_rot = shot_xf.rot + grot;
+            let (sn, cs) = world_rot.sin_cos();
+            shape.draw(atlas, g.font_px * gscale * shot_xf.scale, |ag, ratio, dx, dy| {
+            let (wx, wy) = (cx + dx * cs - dy * sn, cy + dx * sn + dy * cs);
             let half_w = ag.width * ratio * 0.5;
             let half_h = ag.height * ratio * 0.5;
-            let (wx, wy) = shot_xf.apply(gx, gy);
-            let world_rot = shot_xf.rot + grot;
             let uv = [ag.u0, ag.v0, ag.u1, ag.v1];
 
             if g.role == Role::Decoration {
@@ -555,7 +551,7 @@ impl UpstreamSonnetEngine {
                     color: [accent[0], accent[1], accent[2], alpha * 0.14],
                     params: [world_rot, 0.0, 0.0, 0.0],
                 });
-                continue;
+                return;
             }
 
             // Cyan/Red chromatic aberration during entry settle (collapses cleanly to 0 as s -> 1)
@@ -607,6 +603,7 @@ impl UpstreamSonnetEngine {
                 uv_rect: uv,
                 color: [col[0], col[1], col[2], alpha],
                 params: [world_rot, 0.0, 0.0, glow_boost],
+            });
             });
         }
 

@@ -1,12 +1,9 @@
-// Glyph sprites: text shaped with iced's font system and small coverage images, rasterized once into an R8 atlas and
-// drawn as transformed quads.
+// Glyph sprites: cosmic-text shapes runs, then an R8 atlas supplies coverage for transformed quads.
 
 use std::collections::HashMap;
 use std::ops::Range;
-use std::sync::{Arc, PoisonError};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError, RwLock};
 
-use std::sync::{Mutex, MutexGuard, RwLock};
-use once_cell::sync::Lazy;
 use crate::lumiere_upstream::compat::Font;
 use cosmic_text::{
     Attrs, Buffer, CacheKey, CacheKeyFlags, Command, Family, FontSystem, Metrics, Shaping, SwashCache, SwashContent,
@@ -20,7 +17,7 @@ impl LocalFontSystem {
     }
 }
 
-static FONT_SYSTEM: Lazy<RwLock<LocalFontSystem>> = Lazy::new(|| {
+static FONT_SYSTEM: LazyLock<RwLock<LocalFontSystem>> = LazyLock::new(|| {
     let mut db = fontdb::Database::new();
     for path in [
         "/system/fonts/Roboto-Regular.ttf",
@@ -74,15 +71,13 @@ pub(crate) fn font_system() -> &'static RwLock<LocalFontSystem> {
 fn to_attributes(font: Font) -> Attrs<'static> {
     Attrs::new()
         .family(if font.serif { Family::Serif } else { Family::SansSerif })
-        .weight(font.weight.to_cosmic())
+        .weight(font.weight)
 }
 
-#[path = "glyph_blur.rs"]
-mod gaussian;
-pub use gaussian::BlurStats;
-
 const SHADER: &str = include_str!("shaders/glyph.wgsl");
-const INSTANCE_BYTES: usize = 80;
+// Local rect, axes, anchor, RGBA and atlas UVs. Keep in sync with SpriteIn.
+type Instance = [f32; 18];
+const INSTANCE_BYTES: usize = std::mem::size_of::<Instance>();
 /// The atlas starts at 2048 × 1024 and doubles its height, then its width, up to 4096 × 4096.
 const FIRST_SIZE: [u32; 2] = [2048, 1024];
 const LARGEST_SIDE: u32 = 4096;
@@ -93,9 +88,9 @@ const OUTLINE_FILL: f32 = 0.14;
 const ATTRIBUTES: [wgpu::VertexAttribute; 5] = [
     wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x4, offset: 0, shader_location: 0 },
     wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x4, offset: 16, shader_location: 1 },
-    wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x4, offset: 32, shader_location: 2 },
-    wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x4, offset: 48, shader_location: 3 },
-    wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x4, offset: 64, shader_location: 4 },
+    wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x2, offset: 32, shader_location: 2 },
+    wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x4, offset: 40, shader_location: 3 },
+    wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x4, offset: 56, shader_location: 4 },
 ];
 
 /// One shaped glyph. `x`/`y` are its pen position from the left edge and baseline, in logical pixels.
@@ -141,7 +136,7 @@ pub fn shape(text: &str, size: f32, font: Font) -> Shaped {
         shaped.glyphs.extend(run.glyphs.iter().map(|glyph| ShapedGlyph {
             font: glyph.font_id,
             id: glyph.glyph_id,
-            weight: font.weight.to_cosmic().0,
+            weight: font.weight.0,
             flags: glyph.cache_key_flags,
             cluster: glyph.start,
             x: glyph.x + glyph.font_size * glyph.x_offset,
@@ -157,8 +152,6 @@ pub enum Mark {
     /// A glyph at `size` logical pixels, rasterized at no more than `max_scale` physical pixels per logical pixel.
     /// `outline` is the stroke width as a fraction of `size` for hollow glyphs; `0` fills.
     Glyph { glyph: ShapedGlyph, size: f32, outline: f32, max_scale: f32 },
-    /// Gaussian sigma is in the same local logical coordinates as `size` and `Sprite::pen`.
-    BlurredGlyph { glyph: ShapedGlyph, size: f32, outline: f32, max_scale: f32, sigma: f32 },
     /// Image `n` given to `Glyphs::new`, covering the unit square centered on `pen`; `axes` give it its size.
     Image(u16),
 }
@@ -182,9 +175,7 @@ pub struct Sprite {
     pub color: [f32; 4],
 }
 
-/// The sprites of one frame. Shared because `draw` (the program) fills it and `prepare` (the pipeline) reads it: both
-/// hold the same vector, so frames reuse its capacity instead of moving a new one into each primitive. iced draws and
-/// prepares in turn, so the lock is never contended.
+/// The frame cache and its render pass share one reusable vector of sprites.
 #[derive(Clone, Debug, Default)]
 pub struct Batch(Arc<Mutex<Vec<Sprite>>>);
 
@@ -207,19 +198,6 @@ enum Key {
         outline: u32,
     },
     Image(u16),
-}
-
-/// Atlas size (width, height), the marks it holds and the marks the last frame drew, with peaks since the pipeline
-/// was made.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct AtlasStats {
-    pub size: [u32; 2],
-    pub marks: usize,
-    pub live_marks: usize,
-    pub live_texels: u64,
-    pub peak_size: [u32; 2],
-    pub peak_live_marks: usize,
-    pub peak_live_texels: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -266,11 +244,7 @@ impl Atlas {
             view_formats: &[],
         });
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-        let array = texture.create_view(&wgpu::TextureViewDescriptor {
-            dimension: Some(wgpu::TextureViewDimension::D2Array),
-            ..Default::default()
-        });
-        let bind = bind(device, &shared.layout, &shared.uniform, &view, &array, &shared.sampler);
+        let bind = bind(device, &shared.layout, &shared.uniform, &view, &shared.sampler);
         Self { texture, bind, size, rows: Vec::new(), bottom: 0, slots: HashMap::new() }
     }
 
@@ -335,12 +309,13 @@ impl Atlas {
         Some(Slot { row, x, y, width: cell_w, height: cell_h, left: image.left, top: image.top, seen: frame })
     }
 
-    /// Texels of the marks `frame` has shown so far, and how many there are.
-    fn live(&self, frame: u64) -> (u64, usize) {
+    /// Only count texels if placement failed and the atlas might need to grow.
+    fn live_texels(&self, frame: u64) -> u64 {
         self.slots
             .values()
-            .filter(|slot| slot.seen == frame && slot.width > 0)
-            .fold((0, 0), |(area, count), slot| (area + u64::from(slot.width) * u64::from(slot.height), count + 1))
+            .filter(|slot| slot.seen == frame)
+            .map(|slot| u64::from(slot.width) * u64::from(slot.height))
+            .sum()
     }
 
     /// A new atlas of `size` holding only the marks `frame` has shown, copied on the GPU (tallest first).
@@ -447,12 +422,12 @@ impl Atlas {
         at
     }
 
-    fn instance(&self, sprite: &Sprite, scale: f32) -> [f32; 20] {
+    fn instance(&self, sprite: &Sprite, scale: f32) -> Instance {
         let key = key_of(sprite, scale);
         let slot = self.slots.get(&key).copied().filter(|slot| slot.width > 0);
-        let Some(slot) = slot else { return [0.0; 20] };
+        let Some(slot) = slot else { return [0.0; 18] };
         let rect = match (key, sprite.mark) {
-            (Key::Glyph { quarter_px, .. }, Mark::Glyph { size, .. } | Mark::BlurredGlyph { size, .. }) => {
+            (Key::Glyph { quarter_px, .. }, Mark::Glyph { size, .. }) => {
                 let per_px = size / (quarter_px as f32 * 0.25);
                 [
                     sprite.pen[0] + (slot.left - GUTTER as i32) as f32 * per_px,
@@ -484,8 +459,6 @@ impl Atlas {
             sprite.axes[3],
             sprite.anchor[0],
             sprite.anchor[1],
-            0.0,
-            0.0,
             sprite.color[0],
             sprite.color[1],
             sprite.color[2],
@@ -505,7 +478,7 @@ struct Shared {
     uniform: wgpu::Buffer,
 }
 
-/// The glyph sprite pipeline with a fixed instance buffer. The atlas is made on first use and dropped by `release`.
+/// The glyph sprite pipeline with a fixed instance buffer. The atlas is made on first use.
 pub struct Glyphs {
     pipeline: wgpu::RenderPipeline,
     shared: Shared,
@@ -513,14 +486,10 @@ pub struct Glyphs {
     capacity: usize,
     atlas: Option<Atlas>,
     images: Vec<Image>,
-    peak: AtlasStats,
-    staging: Vec<u8>,
+    staging: Vec<Instance>,
     raster: SwashCache,
     frame: u64,
     count: u32,
-    interface: bool,
-    blur_pipeline: Option<gaussian::Pipelines>,
-    blur: Option<gaussian::Cache>,
 }
 
 impl std::fmt::Debug for Glyphs {
@@ -548,7 +517,7 @@ impl Glyphs {
         });
         let uniform = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("folia-glyphs-screen"),
-            size: 16,
+            size: std::mem::size_of::<[f32; 2]>() as u64,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -565,55 +534,11 @@ impl Glyphs {
             capacity,
             atlas: None,
             images,
-            peak: AtlasStats::default(),
-            staging: Vec::with_capacity(capacity * INSTANCE_BYTES),
+            staging: Vec::with_capacity(capacity),
             raster: SwashCache::new(),
             frame: 0,
             count: 0,
-            interface: false,
-            blur_pipeline: None,
-            blur: None,
         }
-    }
-
-    /// Calibrates grid-fitted interface glyphs against Chromium's grayscale raster.
-    pub fn interface(device: &wgpu::Device, format: wgpu::TextureFormat, capacity: usize) -> Self {
-        Self { interface: true, ..Self::new(device, format, capacity, Vec::new()) }
-    }
-
-    /// Compiles Gaussian passes during an owner's background initialization.
-    pub fn warm_blur(&mut self, device: &wgpu::Device) {
-        self.blur_pipeline.get_or_insert_with(|| gaussian::Pipelines::new(device));
-    }
-
-    /// Grows the instance buffers while retaining the pipelines and cached coverage.
-    pub fn reserve(&mut self, device: &wgpu::Device, sprites: usize) {
-        if sprites <= self.capacity {
-            return;
-        }
-        let maximum = (device.limits().max_buffer_size / INSTANCE_BYTES as u64) as usize;
-        let capacity = sprites.checked_next_power_of_two().unwrap_or(sprites).min(maximum);
-        if capacity <= self.capacity {
-            return;
-        }
-        if sprites > maximum {
-            log::warn!("glyph/blur warning");
-        }
-        self.instances = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("folia-glyphs-instances"),
-            size: (capacity * INSTANCE_BYTES) as u64,
-            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        self.staging.reserve((capacity * INSTANCE_BYTES).saturating_sub(self.staging.len()));
-        self.capacity = capacity;
-        if let Some(blur) = &mut self.blur {
-            blur.reserve(device, capacity);
-        }
-    }
-
-    pub fn blur_stats(&self) -> BlurStats {
-        self.blur.as_ref().map_or_else(BlurStats::default, gaussian::Cache::stats)
     }
 
     /// Rasterizes glyphs the atlas lacks and uploads one instance per sprite, so sprite `i` is instance `i`.
@@ -630,11 +555,6 @@ impl Glyphs {
         let sprites = &sprites[..sprites.len().min(self.capacity)];
         if sprites.is_empty() {
             self.count = 0;
-            self.peak.live_marks = 0;
-            self.peak.live_texels = 0;
-            if let Some(blur) = &mut self.blur {
-                blur.idle();
-            }
             return;
         }
         let largest = LARGEST_SIDE.min(device.limits().max_texture_dimension_2d);
@@ -649,66 +569,21 @@ impl Glyphs {
             } else {
                 [(width * 2).min(largest), height]
             };
-            let (live, _) = atlas.live(self.frame);
+            let live = atlas.live_texels(self.frame);
             let crowded = live * 2 > u64::from(width) * u64::from(height);
             let size = if repacked || crowded { grown } else { atlas.size };
             if repacked && size == atlas.size {
-                log::warn!("glyph/blur warning");
+                log::warn!("Lumiere glyph atlas exhausted at {width}x{height}");
                 break;
             }
             *atlas = atlas.repack(device, queue, size, shared, self.frame);
             repacked = true;
         }
-        let mut uniform = [0_u8; 16];
-        for (index, value) in [screen[0], screen[1], f32::from(self.interface), 0.0].into_iter().enumerate() {
-            uniform[index * 4..index * 4 + 4].copy_from_slice(&value.to_le_bytes());
-        }
-        queue.write_buffer(&shared.uniform, 0, &uniform);
-        let has_blur = sprites.iter().any(|sprite| gaussian::requested(sprite, scale).is_some());
-        if has_blur || self.blur.is_some() {
-            let pipelines = self.blur_pipeline.get_or_insert_with(|| gaussian::Pipelines::new(device));
-            let blur =
-                self.blur.get_or_insert_with(|| gaussian::Cache::new(device, atlas, shared, pipelines, self.capacity));
-            blur.prepare(
-                gaussian::Context { device, queue, atlas, shared, pipelines, frame: self.frame },
-                sprites,
-                scale,
-            );
-        }
+        queue.write_buffer(&shared.uniform, 0, bytemuck::bytes_of(&screen));
         self.staging.clear();
-        for sprite in sprites {
-            let mut instance = atlas.instance(sprite, scale);
-            if let Some(blur) = &self.blur {
-                blur.instance(sprite, scale, atlas, &mut instance);
-            }
-            for value in instance {
-                self.staging.extend_from_slice(&value.to_le_bytes());
-            }
-        }
-        if !self.staging.is_empty() {
-            queue.write_buffer(&self.instances, 0, &self.staging);
-        }
+        self.staging.extend(sprites.iter().map(|sprite| atlas.instance(sprite, scale)));
+        queue.write_buffer(&self.instances, 0, bytemuck::cast_slice(&self.staging));
         self.count = sprites.len() as u32;
-        let marks = atlas.slots.values().filter(|slot| slot.width > 0).count();
-        let (live_texels, live_marks) = atlas.live(self.frame);
-        let area = |size: [u32; 2]| u64::from(size[0]) * u64::from(size[1]);
-        if area(atlas.size) > area(self.peak.peak_size) {
-            log::debug!("glyph atlas grown");
-        }
-        self.peak = AtlasStats {
-            size: atlas.size,
-            marks,
-            live_marks,
-            live_texels,
-            peak_size: if area(atlas.size) > area(self.peak.peak_size) { atlas.size } else { self.peak.peak_size },
-            peak_live_marks: self.peak.peak_live_marks.max(live_marks),
-            peak_live_texels: self.peak.peak_live_texels.max(live_texels),
-        };
-    }
-
-    /// The atlas as of the last `prepare`, with the peaks since this pipeline was made.
-    pub fn stats(&self) -> AtlasStats {
-        self.peak
     }
 
     /// Draws sprites `range` (indices into the slice given to `prepare`).
@@ -719,27 +594,15 @@ impl Glyphs {
             return;
         }
         pass.set_pipeline(&self.pipeline);
-        pass.set_bind_group(0, self.blur.as_ref().map_or(&atlas.bind, |blur| &blur.bind), &[]);
+        pass.set_bind_group(0, &atlas.bind, &[]);
         pass.set_vertex_buffer(0, self.instances.slice(..));
         pass.draw(0..6, range);
-    }
-
-    /// Drops the atlas texture; the next `prepare` starts a new one.
-    pub fn release(&mut self) {
-        self.atlas = None;
-        self.blur = None;
-        self.count = 0;
-        self.peak.size = [0, 0];
-        self.peak.marks = 0;
-        self.peak.live_marks = 0;
-        self.peak.live_texels = 0;
     }
 }
 
 fn key_of(sprite: &Sprite, scale: f32) -> Key {
     match sprite.mark {
-        Mark::Glyph { glyph, size, outline, max_scale }
-        | Mark::BlurredGlyph { glyph, size, outline, max_scale, .. } => Key::Glyph {
+        Mark::Glyph { glyph, size, outline, max_scale } => Key::Glyph {
             font: glyph.font,
             id: glyph.id,
             weight: glyph.weight,
@@ -765,7 +628,7 @@ impl Mask {
 }
 
 fn rasterize(cache: &mut SwashCache, system: &mut FontSystem, key: &Key) -> Mask {
-    let Key::Glyph { font, id, weight, flags, quarter_px, outline } = *key else { return Mask::EMPTY };
+    let Key::Glyph { font, id, flags, quarter_px, outline, .. } = *key else { return Mask::EMPTY };
     let px = quarter_px as f32 * 0.25;
     let (cache_key, _, _) = CacheKey::new(font, id, px, (0.0, 0.0), flags);
     let fill = cache.get_image_uncached(system, cache_key).map(mask_of).unwrap_or(Mask::EMPTY);
@@ -922,7 +785,7 @@ fn bind_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
         entries: &[
             wgpu::BindGroupLayoutEntry {
                 binding: 0,
-                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                visibility: wgpu::ShaderStages::VERTEX,
                 ty: wgpu::BindingType::Buffer {
                     ty: wgpu::BufferBindingType::Uniform,
                     has_dynamic_offset: false,
@@ -946,16 +809,6 @@ fn bind_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
                 ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                 count: None,
             },
-            wgpu::BindGroupLayoutEntry {
-                binding: 3,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Texture {
-                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                    view_dimension: wgpu::TextureViewDimension::D2Array,
-                    multisampled: false,
-                },
-                count: None,
-            },
         ],
     })
 }
@@ -965,7 +818,6 @@ fn bind(
     layout: &wgpu::BindGroupLayout,
     uniform: &wgpu::Buffer,
     view: &wgpu::TextureView,
-    blurred: &wgpu::TextureView,
     sampler: &wgpu::Sampler,
 ) -> wgpu::BindGroup {
     device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -975,7 +827,6 @@ fn bind(
             wgpu::BindGroupEntry { binding: 0, resource: uniform.as_entire_binding() },
             wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(view) },
             wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(sampler) },
-            wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(blurred) },
         ],
     })
 }

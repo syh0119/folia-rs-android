@@ -56,7 +56,6 @@ pub struct FrontPass {
     pub bytes: [u8; UNIFORM_BYTES],
     pub decor: [u8; DECOR_BYTES],
     pub particles: Option<Vec<u8>>,
-    pub slot: usize,
 }
 
 pub(super) struct Layer {
@@ -96,7 +95,8 @@ struct FrontGpu {
 }
 
 pub struct NativeLumiereGpu {
-    stages: [Targets; 2],
+    stages: Vec<Targets>,
+    format: wgpu::TextureFormat,
     fronts: [FrontGpu; 2],
     composite: composite::Composite,
 }
@@ -104,10 +104,22 @@ pub struct NativeLumiereGpu {
 impl NativeLumiereGpu {
     pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, format: wgpu::TextureFormat) -> Self {
         Self {
-            stages: [Targets::new(device, format), Targets::new(device, format)],
+            format,
+            stages: vec![Targets::new(device, format), Targets::new(device, format)],
             fronts: [FrontGpu::new(device, format), FrontGpu::new(device, format)],
             composite: composite::Composite::new(device, queue, format),
         }
+    }
+
+    pub(super) fn release_poster(&mut self) {
+        self.stages.truncate(2);
+        self.composite.release_poster();
+    }
+
+    /// Called in the same four-second prebuild window as the poster's shaped text.
+    /// Queue writes for its light/glyph buffers must not alias either lyric layer.
+    pub(super) fn prepare_poster(&mut self, device: &wgpu::Device) {
+        if self.stages.len() == 2 { self.stages.push(Targets::new(device, self.format)); }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -123,7 +135,7 @@ impl NativeLumiereGpu {
         scale_factor: f32,
         base_rgb: [f32; 3],
         has_custom_bg: bool,
-        layers: &[Option<Layer>; 2],
+        layers: &[Option<Layer>; 3],
     ) {
         if width == 0 || height == 0 {
             return;
@@ -147,12 +159,12 @@ impl NativeLumiereGpu {
 
         // Prepare each active layer
         for layer in layers.iter().flatten() {
-            let slot = layer.pass.slot & 1;
+            let slot = layer.pass.slot;
             self.stages[slot].prepare(device, queue, &layer.pass, logical_size, width, height, scale_factor);
-            self.fronts[slot].prepare(queue, &layer.front);
+            if let Some(front) = self.fronts.get_mut(slot) { front.prepare(queue, &layer.front); }
         }
 
-        let compositing = layers[0].is_some()
+        let compositing = layers.iter().flatten().count() > 1
             || layers
                 .iter()
                 .flatten()
@@ -160,17 +172,14 @@ impl NativeLumiereGpu {
 
         if !compositing {
             if let Some(layer) = layers.iter().flatten().next() {
-                let slot = layer.pass.slot & 1;
+                let slot = layer.pass.slot;
                 self.stages[slot].render(encoder, target, &clip, &layer.pass);
-                self.fronts[slot].draw_into(encoder, target, &clip);
+                if let Some(front) = self.fronts.get(slot) { front.draw_into(encoder, target, &clip); }
             }
             return;
         }
 
-        let frames = [
-            layers[0].as_ref().map(|l| l.frame),
-            layers[1].as_ref().map(|l| l.frame),
-        ];
+        let frames = layers.each_ref().map(|layer| layer.as_ref().map(|layer| layer.frame));
         self.composite.sync(device, queue, [width, height], logical_size, frames);
         let Some(output) = self.composite.output() else { return };
         drop(composite::clear(encoder, output));
@@ -179,9 +188,9 @@ impl NativeLumiereGpu {
             let Some(layer) = layer.as_ref().filter(|l| l.frame.alpha > 0.002) else { continue };
             let Some((scene, area)) = self.composite.scene(index) else { continue };
             drop(composite::clear(encoder, scene));
-            let slot = layer.pass.slot & 1;
+            let slot = layer.pass.slot;
             self.stages[slot].render(encoder, scene, &area, &layer.pass);
-            self.fronts[slot].draw_into(encoder, scene, &area);
+            if let Some(front) = self.fronts.get(slot) { front.draw_into(encoder, scene, &area); }
             self.composite.layer(encoder, index);
         }
         self.composite.render(encoder, target, &clip);

@@ -12,12 +12,6 @@ struct Image {
     bind: wgpu::BindGroup,
 }
 
-impl Drop for Image {
-    fn drop(&mut self) {
-        crate::lumiere_upstream::compat::release_source(&self.view);
-    }
-}
-
 struct Uniform {
     buffer: wgpu::Buffer,
     bind: wgpu::BindGroup,
@@ -33,7 +27,7 @@ struct Pictures {
     size: [u32; 2],
     padding: [u32; 2],
     output: Image,
-    layers: [Layer; 2],
+    layers: [Option<Layer>; 3],
 }
 
 pub(super) struct Composite {
@@ -41,8 +35,8 @@ pub(super) struct Composite {
     sampler: wgpu::Sampler,
     blur: wgpu::RenderPipeline,
     compose: wgpu::RenderPipeline,
-    filters: [[Uniform; 6]; 2],
-    frames: [Uniform; 2],
+    filters: [[Uniform; 6]; 3],
+    frames: [Uniform; 3],
     identity: Uniform,
     pictures: Option<Pictures>,
     format: wgpu::TextureFormat,
@@ -127,7 +121,7 @@ impl Composite {
         queue: &wgpu::Queue,
         size: [u32; 2],
         logical: [f32; 2],
-        frames: [Option<Frame>; 2],
+        frames: [Option<Frame>; 3],
     ) {
         let mut size = size;
         let mut padding = std::array::from_fn(|axis| (PADDING * size[axis] as f32 / logical[axis]).ceil() as u32);
@@ -145,17 +139,17 @@ impl Composite {
                 size,
                 padding,
                 output: image(size),
-                layers: std::array::from_fn(|_| Layer {
-                    scene: image(full),
-                    blur: std::array::from_fn(|_| image(full.map(|dimension| dimension.div_ceil(2)))),
-                    filtering: false,
-                }),
+                layers: std::array::from_fn(|_| None),
             });
         }
         let Some(pictures) = &mut self.pictures else { return };
         for (index, frame) in frames.into_iter().enumerate() {
             let Some(frame) = frame else { continue };
-            pictures.layers[index].filtering = frame.blur > 0.3;
+            let layer = pictures.layers[index].get_or_insert_with(|| {
+                let image = |size| Image::new(device, &self.texture_layout, &self.sampler, self.format, size);
+                Layer { scene: image(full), blur: std::array::from_fn(|_| image(full.map(|n| n.div_ceil(2)))), filtering: false }
+            });
+            layer.filtering = frame.blur > 0.3;
             let ratio = [size[0] as f32 / full[0] as f32, size[1] as f32 / full[1] as f32];
             self.frames[index].write(queue, [ratio[0], ratio[1], frame.alpha, frame.scale]);
             let strength = frame.blur / 1.3125_f32.sqrt();
@@ -168,27 +162,31 @@ impl Composite {
         }
     }
 
+    pub(super) fn release_poster(&mut self) {
+        if let Some(pictures) = &mut self.pictures { pictures.layers[2] = None; }
+    }
+
     pub(super) fn output(&self) -> Option<&wgpu::TextureView> {
         self.pictures.as_ref().map(|pictures| &pictures.output.view)
     }
 
     pub(super) fn scene(&self, index: usize) -> Option<(&wgpu::TextureView, Rectangle<u32>)> {
-        self.pictures.as_ref().map(|pictures| {
-            (
-                &pictures.layers[index].scene.view,
+        self.pictures.as_ref().and_then(|pictures| {
+            Some((
+                &pictures.layers[index].as_ref()?.scene.view,
                 Rectangle {
                     x: pictures.padding[0],
                     y: pictures.padding[1],
                     width: pictures.size[0],
                     height: pictures.size[1],
                 },
-            )
+            ))
         })
     }
 
     pub(super) fn layer(&self, encoder: &mut wgpu::CommandEncoder, index: usize) {
         let Some(pictures) = &self.pictures else { return };
-        let layer = &pictures.layers[index];
+        let Some(layer) = &pictures.layers[index] else { return };
         if layer.filtering {
             for pass in 0..6 {
                 let source = if pass == 0 { &layer.scene.bind } else { &layer.blur[(pass - 1) % 2].bind };

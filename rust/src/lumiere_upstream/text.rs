@@ -1,10 +1,10 @@
 // Lumiere text: the lyric window and the background echo of the current scene unit, as glyph sprites.
 
 mod echo;
-mod glyph_line;
+pub(super) mod glyph_line;
 mod marks;
-mod slots;
-mod window;
+pub(super) mod slots;
+pub(super) mod window;
 mod wrap;
 
 use crate::lumiere_upstream::core::Lyrics;
@@ -22,7 +22,6 @@ use window::{Decay, Setup, Window};
 
 pub use glyph_line::LYRIC_FONT;
 pub use marks::images;
-pub use wrap::frame_insets;
 
 /// A sprite that draws nothing: zero area.
 pub const ZERO: Sprite =
@@ -107,6 +106,8 @@ impl Text {
         let unit_lines = &lyrics.lines[lines.clone()];
         let setup = Setup {
             font: scene.typography.font(LYRIC_FONT),
+            spacing: 0.04,
+            drift: 1.0,
             keywords: if tuning.keyword_colors { scene.theme.word_colors.clone() } else { Vec::new() },
             width,
             height,
@@ -153,20 +154,6 @@ impl Text {
         let lines = lyrics.lines.get(self.lines.clone()).unwrap_or_default();
         if let Some(window) = &mut self.window {
             window.paint(lines, time, light, sprites);
-        }
-    }
-
-    /// The window's glyphs as canvas text, for pictures with no shader under them.
-    pub fn each_glyph(
-        &mut self,
-        lyrics: &Lyrics,
-        time: f64,
-        light: &Light<'_>,
-        visit: impl FnMut(&str, [f32; 2], f32, f32, [f32; 4]),
-    ) {
-        let lines = lyrics.lines.get(self.lines.clone()).unwrap_or_default();
-        if let Some(window) = &mut self.window {
-            window.each_glyph(lines, time, light, visit);
         }
     }
 

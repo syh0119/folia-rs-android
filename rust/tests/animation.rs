@@ -13,8 +13,8 @@ fn soda_word_times_and_translation_survive() {
     let data = r#"{"wordTimed":true,"lines":[{"t":100,"d":420,"x":"风雨","tr":"rain","w":[{"t":100,"d":60,"durationMs":35,"x":"风"},{"t":135,"d":385,"x":"雨"}]}]}"#;
     let parsed = song(data, 8000).unwrap();
     assert_eq!(parsed.source.lines[0].translation.as_deref(), Some("rain"));
-    assert_eq!(parsed.lines[0].segments[0].end, 0.135);
-    assert_eq!(parsed.lines[0].segments[1].start, 0.135);
+    assert!((parsed.source.lines[0].words[0].end - 0.135).abs() < 1e-9);
+    assert!((parsed.source.lines[0].words[1].start - 0.135).abs() < 1e-9);
     assert_eq!(parsed.duration, 8.0);
     assert!(!program::build_program(&parsed,"song").paragraphs.is_empty());
     assert_ne!(parsed.revision, song(data, 8000).unwrap().revision);

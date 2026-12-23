@@ -2,7 +2,7 @@
 
 use crate::lumiere_upstream::core::Lyrics;
 use crate::lumiere_upstream::lyrics_util::{
-    ParagraphBoundary, ParagraphKind, ParagraphParams, StructureLine, classify, draft_paragraphs, gap_threshold,
+    ParagraphKind, ParagraphParams, StructureLine, classify, draft_paragraphs, gap_threshold,
     structure_lines,
 };
 
@@ -35,13 +35,6 @@ pub struct Shot {
     pub local: u16,
 }
 
-impl Shot {
-    /// The original id of the cast light position, such as `caustic-drift`.
-    pub fn profile_kind(&self) -> &'static str {
-        PROFILES[self.profile].kind
-    }
-}
-
 /// One paragraph of the program, before any seamless merge.
 #[derive(Clone, Copy)]
 pub struct Span {
@@ -51,12 +44,11 @@ pub struct Span {
     pub opening: bool,
     /// The paragraph's song lines, `[first, end)`.
     pub lines: [usize; 2],
-    pub kind: ParagraphKind,
-    pub boundary: ParagraphBoundary,
 }
 
 #[derive(Clone, Default)]
 pub struct Program {
+    pub lyric_end: Option<f64>,
     pub shots: Vec<Shot>,
     pub spans: Vec<Span>,
     /// The original program seed: the song id, or `lumiere` when the song has none.
@@ -70,6 +62,7 @@ impl Program {
     pub fn compile(lyrics: &Lyrics, seed: &str, seamless: bool) -> Program {
         let seed = if seed.is_empty() { "lumiere" } else { seed };
         let structure = structure_lines(&lyrics.lines);
+        let lyric_end = structure.iter().map(|l| l.render_end).reduce(f64::max);
         let plans = if structure.is_empty() {
             instrumental_plans(INSTRUMENTAL_DURATION)
         } else {
@@ -91,8 +84,6 @@ impl Program {
                 lyric_end: plan.lyric_end,
                 opening,
                 lines,
-                kind: plan.kind,
-                boundary: plan.boundary,
             });
             for (shot_index, planned) in split_long_bridges(plan_shots(plan)).iter().enumerate() {
                 let profile = cast(seed, index, shot_index, plan.kind, planned.bridge, &recent, family);
@@ -114,7 +105,7 @@ impl Program {
             }
         }
         let seamless = seamless && spans.len() >= 2;
-        Program { shots, spans, seed: seed.to_owned(), seamless }
+        Program { shots, spans, lyric_end, seed: seed.to_owned(), seamless }
     }
 
     pub fn active(&self, time: f64) -> usize {
@@ -134,6 +125,7 @@ impl Program {
 
     pub(super) fn unit(&self, index: usize) -> Self {
         Self {
+            lyric_end: self.lyric_end,
             shots: self.shots.iter().filter(|shot| usize::from(shot.paragraph) == index).cloned().collect(),
             spans: self.spans.clone(),
             seed: self.seed.clone(),
@@ -146,7 +138,6 @@ impl Program {
 struct Plan<'a> {
     lines: Vec<StructureLine<'a>>,
     kind: ParagraphKind,
-    boundary: ParagraphBoundary,
     start: f64,
     end: f64,
     lyric_end: f64,
@@ -180,7 +171,6 @@ fn lyric_plans<'a>(lyrics: &Lyrics, structure: &[StructureLine<'a>]) -> Vec<Plan
         plans.push(Plan {
             lines: Vec::new(),
             kind: ParagraphKind::Break,
-            boundary: ParagraphBoundary::Intro,
             start: 0.0,
             end: first_start,
             lyric_end: first_start,
@@ -192,7 +182,6 @@ fn lyric_plans<'a>(lyrics: &Lyrics, structure: &[StructureLine<'a>]) -> Vec<Plan
         plans.push(Plan {
             lines: draft.lines.clone(),
             kind: classify(&draft.lines, index, drafts.len()),
-            boundary: draft.boundary,
             start: if index == 0 && !intro { first_start.min(0.0) } else { first.line.start },
             end: next.unwrap_or(program_end),
             lyric_end: last.render_end,
@@ -208,8 +197,7 @@ fn instrumental_plans<'a>(duration: f64) -> Vec<Plan<'a>> {
         .map(|index| {
             let start = duration * index as f64 / count as f64;
             let end = if index + 1 == count { duration } else { duration * (index + 1) as f64 / count as f64 };
-            let boundary = if index == 0 { ParagraphBoundary::SongStart } else { ParagraphBoundary::Instrumental };
-            Plan { lines: Vec::new(), kind: ParagraphKind::Break, boundary, start, end, lyric_end: end }
+            Plan { lines: Vec::new(), kind: ParagraphKind::Break, start, end, lyric_end: end }
         })
         .collect()
 }

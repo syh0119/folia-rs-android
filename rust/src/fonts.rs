@@ -1,6 +1,9 @@
 use std::collections::HashMap;
 use std::path::Path;
 
+#[path = "fonts/classic.rs"]
+pub(crate) mod classic;
+
 use cosmic_text::{
     fontdb, Attrs, Buffer, CacheKey, Family, FontSystem, Metrics, Shaping, SwashCache,
     SwashContent, Weight,
@@ -50,6 +53,8 @@ pub struct GlyphAtlas {
     cursor_y: u32,
     row_h: u32,
     cache: HashMap<GlyphLookupKey, AtlasGlyph>,
+    classic: classic::ClassicFontCache,
+    shaped_cache: HashMap<CacheKey, AtlasGlyph>,
     serif_cjk_family: Option<String>,
     sans_cjk_family: Option<String>,
     sans_latin_family: Option<String>,
@@ -78,29 +83,64 @@ pub fn pick_bucket_px(target_px: f32) -> u16 {
 }
 
 impl GlyphAtlas {
-    pub fn new() -> Self {
+    pub fn new() -> Self { Self::with_font_profile(false) }
+
+    /// The migrated styles were laid out for the host port's font set/generic families.
+    /// Classic/Sonnet continue to use the wider script fallback set of this library.
+    pub fn for_migrated_styles() -> Self { Self::with_font_profile(true) }
+
+    /// Changing renderer families invalidates both CPU UVs and the GPU's shared R8 texture.
+    pub fn switch_style_family(&mut self, imported: bool) {
+        let generation = self.epoch.wrapping_add(1);
+        *self = Self::with_font_profile(imported);
+        self.epoch = generation;
+        self.dirty = true;
+        self.dirty_min_y = 0;
+        self.dirty_max_y = ATLAS_SIZE;
+    }
+
+    fn with_font_profile(imported: bool) -> Self {
         let mut db = fontdb::Database::new();
         let candidates = [
             #[cfg(windows)]
-            "C:/Windows/Fonts/msyh.ttc",
+            ("C:/Windows/Fonts/msyh.ttc", true),
             #[cfg(windows)]
-            "C:/Windows/Fonts/msyhbd.ttc",
+            ("C:/Windows/Fonts/msyhbd.ttc", true),
             #[cfg(windows)]
-            "C:/Windows/Fonts/simsun.ttc",
+            ("C:/Windows/Fonts/simsun.ttc", true),
             #[cfg(windows)]
-            "C:/Windows/Fonts/segoeui.ttf",
-            "/system/fonts/NotoSansCJK-Regular.ttc",
-            "/system/fonts/SysSans-Hans-Regular.ttf",
-            "/system/fonts/SourceSansPro-Bold.ttf",
-            "/system/fonts/SourceSansPro-Regular.ttf",
-            "/system/fonts/DroidSans-Bold.ttf",
-            "/system/fonts/Roboto-Regular.ttf",
-            "/system/fonts/NotoSerifCJK-Regular.ttc",
-            "/system/fonts/NotoSerif-Bold.ttf",
-            "/system/fonts/NotoSerif-Regular.ttf",
-            "/system/fonts/Oplus-Serif.ttf",
+            ("C:/Windows/Fonts/segoeui.ttf", true),
+            #[cfg(windows)]
+            ("C:/Windows/Fonts/segoeuib.ttf", false),
+            #[cfg(windows)]
+            ("C:/Windows/Fonts/times.ttf", false),
+            #[cfg(windows)]
+            ("C:/Windows/Fonts/timesbd.ttf", false),
+            #[cfg(windows)]
+            ("C:/Windows/Fonts/seguiemj.ttf", false),
+            ("/system/fonts/NotoSansCJK-Regular.ttc", true),
+            ("/system/fonts/NotoSansCJK-Bold.ttc", false),
+            ("/system/fonts/SysSans-Hans-Regular.ttf", true),
+            ("/system/fonts/SourceSansPro-Bold.ttf", true),
+            ("/system/fonts/SourceSansPro-Regular.ttf", true),
+            ("/system/fonts/DroidSans-Bold.ttf", true),
+            ("/system/fonts/Roboto-Regular.ttf", true),
+            ("/system/fonts/NotoSerifCJK-Regular.ttc", true),
+            ("/system/fonts/NotoSerifCJK-Bold.ttc", false),
+            ("/system/fonts/NotoSerif-Bold.ttf", true),
+            ("/system/fonts/NotoSerif-Regular.ttf", true),
+            ("/system/fonts/Oplus-Serif.ttf", true),
+            ("/system/fonts/Roboto-Bold.ttf", false),
+            ("/system/fonts/NotoSansArabic-Regular.ttf", false),
+            ("/system/fonts/NotoNaskhArabic-Regular.ttf", false),
+            ("/system/fonts/NotoNaskhArabicUI-Regular.ttf", false),
+            ("/system/fonts/NotoSansHebrew-Regular.ttf", false),
+            ("/system/fonts/NotoSansDevanagari-Regular.ttf", false),
+            ("/system/fonts/NotoSansThai-Regular.ttf", false),
+            ("/system/fonts/NotoColorEmoji.ttf", false),
         ];
-        for path in candidates {
+        for (path, in_original_style_font_set) in candidates {
+            if imported && !in_original_style_font_set { continue; }
             if Path::new(path).exists() {
                 let _ = db.load_font_file(path);
             }
@@ -134,13 +174,40 @@ impl GlyphAtlas {
             }
         }
         log::info!(
-            "FontSystem loaded {} faces (serif_cjk={:?}, sans_cjk={:?}, sans_latin={:?})",
+            "FontSystem loaded {} faces (sans_cjk={:?}, sans_latin={:?})",
             db.len(),
-            serif_cjk_family,
             sans_cjk_family,
             sans_latin_family
         );
 
+        if imported {
+            let first_family = db
+                .faces()
+                .next()
+                .and_then(|f| f.families.first().map(|(n, _)| n.clone()));
+            if let Some(ref fam) = serif_cjk_family
+                .as_ref()
+                .or(sans_latin_family.as_ref())
+                .or(sans_cjk_family.as_ref())
+                .or(first_family.as_ref())
+            {
+                db.set_serif_family(*fam);
+            }
+            if let Some(ref fam) = sans_latin_family
+                .as_ref()
+                .or(sans_cjk_family.as_ref())
+                .or(serif_cjk_family.as_ref())
+                .or(first_family.as_ref())
+            {
+                db.set_sans_serif_family(*fam);
+            }
+            if let Some(ref fam) = sans_latin_family
+                .as_ref()
+                .or(first_family.as_ref())
+            {
+                db.set_monospace_family(*fam);
+            }
+        }
         let font_system = FontSystem::new_with_locale_and_db("zh-CN".to_string(), db);
         let swash_cache = SwashCache::new();
 
@@ -156,6 +223,8 @@ impl GlyphAtlas {
             cursor_y: 2,
             row_h: 0,
             cache: HashMap::with_capacity(512),
+            classic: classic::ClassicFontCache::default(),
+            shaped_cache: HashMap::with_capacity(512),
             serif_cjk_family,
             sans_cjk_family,
             sans_latin_family,
@@ -167,53 +236,13 @@ impl GlyphAtlas {
         self.cursor_x = 2;
         self.cursor_y = 2;
         self.row_h = 0;
-        self.epoch = self.epoch.wrapping_add(1);
         self.cache.clear();
+        self.classic.on_clear();
+        self.epoch = self.epoch.wrapping_add(1);
+        self.shaped_cache.clear();
         self.dirty = true;
         self.dirty_min_y = 0;
         self.dirty_max_y = ATLAS_SIZE;
-    }
-
-    fn attrs_for<'a>(&'a self, ch: &str, style: FontStyleKind) -> Attrs<'a> {
-        let is_cjk = ch.chars().any(|c| {
-            let u = c as u32;
-            (0x3000..=0x9FFF).contains(&u) || (0xAC00..=0xD7AF).contains(&u) || (0xF900..=0xFAFF).contains(&u)
-        });
-
-        match style {
-            FontStyleKind::SerifBold => {
-                let fam = if is_cjk {
-                    self.serif_cjk_family.as_deref().map_or(Family::Serif, Family::Name)
-                } else {
-                    Family::Serif
-                };
-                Attrs::new().family(fam).weight(Weight::BOLD)
-            }
-            FontStyleKind::SerifRegular => {
-                let fam = if is_cjk {
-                    self.serif_cjk_family.as_deref().map_or(Family::Serif, Family::Name)
-                } else {
-                    Family::Serif
-                };
-                Attrs::new().family(fam).weight(Weight::NORMAL)
-            }
-            FontStyleKind::SansBold => {
-                let fam = if is_cjk {
-                    self.sans_cjk_family.as_deref().map_or(Family::SansSerif, Family::Name)
-                } else {
-                    self.sans_latin_family.as_deref().map_or(Family::SansSerif, Family::Name)
-                };
-                Attrs::new().family(fam).weight(Weight::BOLD)
-            }
-            FontStyleKind::SansRegular => {
-                let fam = if is_cjk {
-                    self.sans_cjk_family.as_deref().map_or(Family::SansSerif, Family::Name)
-                } else {
-                    self.sans_latin_family.as_deref().map_or(Family::SansSerif, Family::Name)
-                };
-                Attrs::new().family(fam).weight(Weight::NORMAL)
-            }
-        }
     }
 
     pub fn get_or_rasterize(
@@ -240,27 +269,20 @@ impl GlyphAtlas {
             let u = c as u32;
             (0x3000..=0x9FFF).contains(&u) || (0xAC00..=0xD7AF).contains(&u) || (0xF900..=0xFAFF).contains(&u)
         });
-        let serif_fam = self.serif_cjk_family.clone();
-        let sans_fam = self.sans_cjk_family.clone();
-        let latin_fam = self.sans_latin_family.clone();
-        let attrs = match style {
-            FontStyleKind::SerifBold => {
-                let fam = if is_cjk { serif_fam.as_deref().map_or(Family::Serif, Family::Name) } else { Family::Serif };
-                Attrs::new().family(fam).weight(Weight::BOLD)
-            }
-            FontStyleKind::SerifRegular => {
-                let fam = if is_cjk { serif_fam.as_deref().map_or(Family::Serif, Family::Name) } else { Family::Serif };
-                Attrs::new().family(fam).weight(Weight::NORMAL)
-            }
-            FontStyleKind::SansBold => {
-                let fam = if is_cjk { sans_fam.as_deref().map_or(Family::SansSerif, Family::Name) } else { latin_fam.as_deref().map_or(Family::SansSerif, Family::Name) };
-                Attrs::new().family(fam).weight(Weight::BOLD)
-            }
-            FontStyleKind::SansRegular => {
-                let fam = if is_cjk { sans_fam.as_deref().map_or(Family::SansSerif, Family::Name) } else { latin_fam.as_deref().map_or(Family::SansSerif, Family::Name) };
-                Attrs::new().family(fam).weight(Weight::NORMAL)
-            }
+        let serif = matches!(style, FontStyleKind::SerifBold | FontStyleKind::SerifRegular);
+        let family = match (serif, is_cjk) {
+            (true, true) => self.serif_cjk_family.as_deref().map_or(Family::Serif, Family::Name),
+            (true, false) => Family::Serif,
+            (false, true) => self.sans_cjk_family.as_deref().map_or(Family::SansSerif, Family::Name),
+            (false, false) => self.sans_latin_family.as_deref().map_or(Family::SansSerif, Family::Name),
         };
+        let weight = match style {
+            FontStyleKind::SansBold | FontStyleKind::SerifBold => Weight::BOLD,
+            FontStyleKind::SansRegular | FontStyleKind::SerifRegular => Weight::NORMAL,
+        };
+        let attrs = Attrs::new()
+            .family(family)
+            .weight(weight);
         buffer.set_text(&mut self.font_system, text, &attrs, Shaping::Advanced);
         buffer.shape_until_scroll(&mut self.font_system, false);
 
@@ -275,6 +297,12 @@ impl GlyphAtlas {
             }
         }
 
+        let entry = self.rasterize_key(physical_key, bpx, advance, false).expect("legacy atlas permits eviction");
+        self.cache.insert(key, entry);
+        entry
+    }
+
+    fn rasterize_key(&mut self, physical_key: Option<CacheKey>, bpx: f32, advance: f32, defer_clear: bool) -> Option<AtlasGlyph> {
         let mut entry = AtlasGlyph {
             u0: 0.0,
             v0: 0.0,
@@ -302,6 +330,8 @@ impl GlyphAtlas {
                         self.row_h = 0;
                     }
                     if self.cursor_y + alloc_h >= ATLAS_SIZE {
+                        // Don't invalidate a glyph already referenced by this Classic draw list.
+                        if defer_clear { return None; }
                         self.clear();
                     }
 
@@ -350,37 +380,40 @@ impl GlyphAtlas {
             }
         }
 
-        self.cache.insert(key, entry);
-        entry
+        Some(entry)
+    }
+    pub fn family_for(&self, text: &str, serif: bool) -> Family<'_> {
+        let is_cjk = text.chars().any(|c| {
+            let u = c as u32;
+            (0x3000..=0x9FFF).contains(&u)
+                || (0xAC00..=0xD7AF).contains(&u)
+                || (0xF900..=0xFAFF).contains(&u)
+        });
+        if serif {
+            if is_cjk {
+                self.serif_cjk_family
+                    .as_deref()
+                    .map_or(Family::Serif, Family::Name)
+            } else {
+                Family::Serif
+            }
+        } else if is_cjk {
+            self.sans_cjk_family
+                .as_deref()
+                .map_or(Family::SansSerif, Family::Name)
+        } else {
+            self.sans_latin_family
+                .as_deref()
+                .map_or(Family::SansSerif, Family::Name)
+        }
     }
 
-    pub fn measure_word(&mut self, text: &str, font_px: f32, style: FontStyleKind, vertical: bool) -> (f32, f32) {
-        if text.trim().is_empty() {
-            return (font_px * 0.28, font_px * 1.1);
-        }
-        if vertical {
-            let mut total_h = 0.0_f32;
-            let mut max_w = font_px * 0.85;
-            for ch in text.chars() {
-                let mut buf = [0u8; 4];
-                let s = ch.encode_utf8(&mut buf);
-                let g = self.get_or_rasterize(s, font_px, style);
-                let scale = font_px / g.bucket_px;
-                let adv = g.advance * scale;
-                total_h += font_px * 1.04;
-                max_w = max_w.max(adv * 1.05);
-            }
-            (max_w, total_h.max(font_px))
-        } else {
-            let mut total_w = 0.0_f32;
-            for ch in text.chars() {
-                let mut buf = [0u8; 4];
-                let s = ch.encode_utf8(&mut buf);
-                let g = self.get_or_rasterize(s, font_px, style);
-                let scale = font_px / g.bucket_px;
-                total_w += g.advance * scale;
-            }
-            (total_w.max(font_px * 0.4), font_px * 1.18)
-        }
+    /// Preserve the glyph identity produced by cosmic-text rather than shaping a single scalar.
+    pub fn rasterize_cache_key(&mut self, key: CacheKey) -> AtlasGlyph {
+        if let Some(&g) = self.shaped_cache.get(&key) { return g; }
+        let entry = self.rasterize_key(Some(key), f32::from_bits(key.font_size_bits), 0.0, false)
+            .expect("this shaping path permits atlas eviction");
+        self.shaped_cache.insert(key, entry);
+        entry
     }
 }

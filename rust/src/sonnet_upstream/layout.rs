@@ -167,7 +167,8 @@ pub fn approx_char_width(ch: &str, font_px: f32) -> f32 {
 }
 
 pub fn approx_text_width(s: &str, font_px: f32) -> f32 {
-    let w: f32 = s.chars().map(|c| approx_char_width(&c.to_string(), font_px)).sum();
+    use unicode_segmentation::UnicodeSegmentation;
+    let w: f32 = s.graphemes(true).map(|g| approx_char_width(g, font_px)).sum();
     w.max(font_px * 0.4)
 }
 
@@ -192,6 +193,16 @@ struct BoxItem {
     y: f32,
     enter_x: f32,
     enter_y: f32,
+}
+
+#[cfg(test)]
+mod cluster_measurement {
+    use super::*;
+    #[test]
+    fn combining_marks_and_joiners_do_not_add_layout_cells() {
+        assert_eq!(approx_text_width("é", 80.), approx_char_width("e", 80.));
+        assert_eq!(approx_text_width("👨‍👩‍👧‍👦", 80.), approx_char_width("👨‍👩‍👧‍👦", 80.));
+    }
 }
 
 fn fit_scale_loop(boxes: &mut [BoxItem], width: f32, height: f32, mut run: impl FnMut(&mut [BoxItem], f32)) {
@@ -808,7 +819,7 @@ pub fn compute_shot_layout(
         .map(|(i, &m)| if span_m > 0.001 { (m - min_m) / span_m } else { i as f32 / flat.len().saturating_sub(1).max(1) as f32 })
         .collect();
 
-    let char_sum: usize = flat.iter().map(|s| s.text.trim().chars().count().max(1)).sum::<usize>() + flat.len();
+    let char_sum: usize = flat.iter().map(|s| s.text.trim().encode_utf16().count().max(1)).sum::<usize>() + flat.len();
     let joined_seed = hash_str(&flat.iter().map(|s| s.text.as_str()).collect::<Vec<_>>().join("\u{241F}"));
     let mut edit_var = char_sum % 5;
     let ribbon_var = char_sum % 3;
@@ -870,7 +881,7 @@ pub fn compute_shot_layout(
             let mut bw = if rotate_latin { fpx * 1.2 } else { text_w };
             let mut bh = if rotate_latin { text_w } else { fpx * 1.2 };
             if vert {
-                let gcount = seg.graphemes.len().max(seg.text.chars().count()).max(1);
+                let gcount = seg.graphemes.len().max(1);
                 bw = fpx;
                 bh = (gcount as f32) * fpx * 0.92;
             }
@@ -884,7 +895,7 @@ pub fn compute_shot_layout(
                 bh *= shrink;
             }
             let (v_w, v_h, v_scale) = if shot_kind == ShotKind::PosterBlocks && has_cjk(&seg.text) {
-                let gcount = seg.graphemes.len().max(seg.text.chars().count()).max(1);
+                let gcount = seg.graphemes.len().max(1);
                 let rw = fpx;
                 let rh = (gcount as f32) * fpx * 0.92;
                 let a = (max_w / rw.max(1.0)).min(max_h / rh.max(1.0)).min(1.0);

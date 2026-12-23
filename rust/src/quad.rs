@@ -21,14 +21,91 @@ pub struct QuadInstance {
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct QuadUniforms {
     screen_size: [f32; 4],
+    clip_rect: [f32; 4],
 }
 
 pub struct QuadStage {
     quad_pipe: wgpu::RenderPipeline,
+    swap_pipe: wgpu::RenderPipeline,
+    quad_bgl: wgpu::BindGroupLayout,
     quad_uniform_buf: wgpu::Buffer,
+    clip_uniform_buf: wgpu::Buffer,
     quad_instance_buf: wgpu::Buffer,
     quad_bind: wgpu::BindGroup,
+    clip_bind: wgpu::BindGroup,
     pub atlas_tex: wgpu::Texture,
+}
+
+fn create_quad_pipeline(
+    device: &wgpu::Device,
+    quad_bgl: &wgpu::BindGroupLayout,
+    format: wgpu::TextureFormat,
+    label: &str,
+) -> wgpu::RenderPipeline {
+    let quad_mod = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("quad_mod"),
+        source: wgpu::ShaderSource::Wgsl(QUAD_WGSL.into()),
+    });
+    let quad_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: None,
+        bind_group_layouts: &[quad_bgl],
+        push_constant_ranges: &[],
+    });
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some(label),
+        layout: Some(&quad_pl),
+        vertex: wgpu::VertexState {
+            module: &quad_mod,
+            entry_point: Some("vs_main"),
+            buffers: &[wgpu::VertexBufferLayout {
+                array_stride: std::mem::size_of::<QuadInstance>() as u64,
+                step_mode: wgpu::VertexStepMode::Instance,
+                attributes: &[
+                    wgpu::VertexAttribute {
+                        offset: 0,
+                        shader_location: 0,
+                        format: wgpu::VertexFormat::Float32x2,
+                    },
+                    wgpu::VertexAttribute {
+                        offset: 8,
+                        shader_location: 1,
+                        format: wgpu::VertexFormat::Float32x2,
+                    },
+                    wgpu::VertexAttribute {
+                        offset: 16,
+                        shader_location: 2,
+                        format: wgpu::VertexFormat::Float32x4,
+                    },
+                    wgpu::VertexAttribute {
+                        offset: 32,
+                        shader_location: 3,
+                        format: wgpu::VertexFormat::Float32x4,
+                    },
+                    wgpu::VertexAttribute {
+                        offset: 48,
+                        shader_location: 4,
+                        format: wgpu::VertexFormat::Float32x4,
+                    },
+                ],
+            }],
+            compilation_options: Default::default(),
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: &quad_mod,
+            entry_point: Some("fs_main"),
+            targets: &[Some(wgpu::ColorTargetState {
+                format,
+                blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+            compilation_options: Default::default(),
+        }),
+        primitive: wgpu::PrimitiveState::default(),
+        depth_stencil: None,
+        multisample: wgpu::MultisampleState::default(),
+        multiview: None,
+        cache: None,
+    })
 }
 
 impl QuadStage {
@@ -36,6 +113,7 @@ impl QuadStage {
         device: &wgpu::Device,
         linear_sampler: &wgpu::Sampler,
         hdr_format: wgpu::TextureFormat,
+        swap_format: wgpu::TextureFormat,
     ) -> Self {
         let atlas_tex = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("glyph_atlas"),
@@ -54,6 +132,12 @@ impl QuadStage {
         let atlas_view = atlas_tex.create_view(&wgpu::TextureViewDescriptor::default());
         let quad_uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("quad_uni"),
+            size: std::mem::size_of::<QuadUniforms>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let clip_uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("quad_clip_uni"),
             size: std::mem::size_of::<QuadUniforms>() as u64,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
@@ -113,78 +197,46 @@ impl QuadStage {
                 },
             ],
         });
-        let quad_mod = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("quad_mod"),
-            source: wgpu::ShaderSource::Wgsl(QUAD_WGSL.into()),
+        let clip_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("quad_clip_bind"),
+            layout: &quad_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: clip_uniform_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&atlas_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::Sampler(linear_sampler),
+                },
+            ],
         });
-        let quad_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: None,
-            bind_group_layouts: &[&quad_bgl],
-            push_constant_ranges: &[],
-        });
-        let quad_pipe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("quad_pipe"),
-            layout: Some(&quad_pl),
-            vertex: wgpu::VertexState {
-                module: &quad_mod,
-                entry_point: Some("vs_main"),
-                buffers: &[wgpu::VertexBufferLayout {
-                    array_stride: std::mem::size_of::<QuadInstance>() as u64,
-                    step_mode: wgpu::VertexStepMode::Instance,
-                    attributes: &[
-                        wgpu::VertexAttribute {
-                            offset: 0,
-                            shader_location: 0,
-                            format: wgpu::VertexFormat::Float32x2,
-                        },
-                        wgpu::VertexAttribute {
-                            offset: 8,
-                            shader_location: 1,
-                            format: wgpu::VertexFormat::Float32x2,
-                        },
-                        wgpu::VertexAttribute {
-                            offset: 16,
-                            shader_location: 2,
-                            format: wgpu::VertexFormat::Float32x4,
-                        },
-                        wgpu::VertexAttribute {
-                            offset: 32,
-                            shader_location: 3,
-                            format: wgpu::VertexFormat::Float32x4,
-                        },
-                        wgpu::VertexAttribute {
-                            offset: 48,
-                            shader_location: 4,
-                            format: wgpu::VertexFormat::Float32x4,
-                        },
-                    ],
-                }],
-                compilation_options: Default::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &quad_mod,
-                entry_point: Some("fs_main"),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: hdr_format,
-                    blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-                compilation_options: Default::default(),
-            }),
-            primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview: None,
-            cache: None,
-        });
+        let quad_pipe = create_quad_pipeline(device, &quad_bgl, hdr_format, "quad_pipe_hdr");
+        let swap_pipe = create_quad_pipeline(device, &quad_bgl, swap_format, "quad_pipe_swap");
 
         Self {
             quad_pipe,
+            swap_pipe,
+            quad_bgl,
             quad_uniform_buf,
+            clip_uniform_buf,
             quad_instance_buf,
             quad_bind,
+            clip_bind,
             atlas_tex,
         }
+    }
+
+    pub fn rebuild_swap_pipeline(
+        &mut self,
+        device: &wgpu::Device,
+        swap_format: wgpu::TextureFormat,
+    ) {
+        self.swap_pipe = create_quad_pipeline(device, &self.quad_bgl, swap_format, "quad_pipe_swap");
     }
 
     pub fn upload_atlas(&self, queue: &wgpu::Queue, atlas: &mut GlyphAtlas) {
@@ -228,6 +280,7 @@ impl QuadStage {
     ) -> usize {
         let quad_u = QuadUniforms {
             screen_size: [w, h, 1.0 / w, 1.0 / h],
+            clip_rect: [-1.0e6, 1.0e6, 0.0, 0.0],
         };
         queue.write_buffer(&self.quad_uniform_buf, 0, bytemuck::bytes_of(&quad_u));
 
@@ -243,12 +296,57 @@ impl QuadStage {
         inst_count
     }
 
+    pub fn prepare_clip(
+        &self,
+        queue: &wgpu::Queue,
+        w: f32,
+        h: f32,
+        clip_rect: [f32; 4],
+    ) {
+        let clip_u = QuadUniforms {
+            screen_size: [w, h, 1.0 / w, 1.0 / h],
+            clip_rect,
+        };
+        queue.write_buffer(&self.clip_uniform_buf, 0, bytemuck::bytes_of(&clip_u));
+    }
+
     pub fn draw(&self, rpass: &mut wgpu::RenderPass<'_>, inst_count: usize) {
         if inst_count > 0 {
             rpass.set_pipeline(&self.quad_pipe);
             rpass.set_bind_group(0, &self.quad_bind, &[]);
             rpass.set_vertex_buffer(0, self.quad_instance_buf.slice(..));
             rpass.draw(0..6, 0..(inst_count as u32));
+        }
+    }
+
+    pub fn draw_swap(&self, rpass: &mut wgpu::RenderPass<'_>, inst_count: usize) {
+        if inst_count > 0 {
+            rpass.set_pipeline(&self.swap_pipe);
+            rpass.set_bind_group(0, &self.quad_bind, &[]);
+            rpass.set_vertex_buffer(0, self.quad_instance_buf.slice(..));
+            rpass.draw(0..6, 0..(inst_count as u32));
+        }
+    }
+
+    pub fn draw_swap_range(
+        &self,
+        rpass: &mut wgpu::RenderPass<'_>,
+        range: std::ops::Range<u32>,
+        use_clip: bool,
+    ) {
+        if range.start < range.end {
+            rpass.set_pipeline(&self.swap_pipe);
+            rpass.set_bind_group(
+                0,
+                if use_clip {
+                    &self.clip_bind
+                } else {
+                    &self.quad_bind
+                },
+                &[],
+            );
+            rpass.set_vertex_buffer(0, self.quad_instance_buf.slice(..));
+            rpass.draw(0..6, range);
         }
     }
 }
