@@ -144,6 +144,7 @@ pub(crate) fn instrumental(validated: &LyricSong) -> LyricSong {
         row_starts: vec![],
         source_timing: vec![],
         classic_word_colors: vec![],
+        miro_transparent: false,
         lines: vec![],
     }
 }

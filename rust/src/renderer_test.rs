@@ -19,11 +19,169 @@ fn background_policy_preserves_the_host_choice_across_style_switches() {
         for &(mode, name) in VisualMode::ALL {
             r.set_mode(mode);
             let expected = match name {
-                "still" | "machi" | "metaphor" | "tune" => BgMode::Off,
+                "still" | "machi" | "metaphor" | "tune" | "nebbia" | "miro" => BgMode::Off,
                 _ => requested,
             };
             assert_eq!(r.effective_bg_mode(), expected, "{name}");
             assert_eq!(r.bg_mode, requested);
+        }
+    }
+}
+
+#[test]
+fn miro_background_requires_boolean_true_and_resets_with_the_lyrics() {
+    let mut r = renderer();
+    let mut payload: serde_json::Value = serde_json::from_str(LYRICS).unwrap();
+    payload["miroTuning"] = serde_json::json!({"transparent": true});
+    let enabled = payload.to_string();
+    let load = |r: &mut FoliaRenderer, source: &str| {
+        r.set_lyrics(source, "", "", 8.16, 25_000, false);
+        assert!(r.song.is_some());
+    };
+    let check_paper = |r: &mut FoliaRenderer, expected: bool| {
+        draw(r);
+        let has = |kind| r.quads_scratch.iter().any(|q| q.params[1] == kind);
+        assert!(has(0.), "missing text");
+        assert_eq!(has(19.), expected, "paper gradient");
+        assert_eq!(has(20.), expected, "paper waves");
+    };
+    for mode in [BgMode::Latent, BgMode::Monet, BgMode::Off] {
+        r.set_bg_mode(mode);
+        r.set_mode(VisualMode::Fume);
+        load(&mut r, &enabled);
+        r.set_mode(VisualMode::Miro);
+        assert_eq!(r.effective_bg_mode(), mode);
+        check_paper(&mut r, false);
+        r.set_mode(VisualMode::Nebbia);
+        assert_eq!(r.effective_bg_mode(), BgMode::Off);
+        r.set_mode(VisualMode::Miro);
+        assert_eq!(r.effective_bg_mode(), mode);
+        check_paper(&mut r, false);
+        load(&mut r, LYRICS);
+        assert_eq!(r.effective_bg_mode(), BgMode::Off);
+        check_paper(&mut r, true);
+        r.set_mode(VisualMode::Fume);
+        assert_eq!(r.effective_bg_mode(), mode);
+    }
+    r.set_mode(VisualMode::Miro);
+    r.set_bg_mode(BgMode::Monet);
+    for value in [false.into(), "true".into(), 1.into(), serde_json::Value::Null] {
+        payload["miroTuning"]["transparent"] = value;
+        load(&mut r, &payload.to_string());
+        assert_eq!(r.effective_bg_mode(), BgMode::Off);
+        check_paper(&mut r, true);
+    }
+    load(&mut r, &enabled);
+    assert_eq!(r.effective_bg_mode(), BgMode::Monet);
+    load(&mut r, "[00:00.00]Back to paper");
+    assert_eq!(r.effective_bg_mode(), BgMode::Off);
+    check_paper(&mut r, true);
+}
+
+#[test]
+fn nebbia_background_requires_an_explicit_backdrop_for_each_payload() {
+    let mut r = renderer();
+    r.set_mode(VisualMode::Nebbia);
+    assert_eq!(r.effective_bg_mode(), BgMode::Off);
+    for mode in [BgMode::Latent, BgMode::Monet, BgMode::Off] {
+        r.set_bg_mode(mode);
+        for (behind, expected) in [
+            ("backdrop", mode), ("night", BgMode::Off), ("snowNight", BgMode::Off),
+            ("aquarium", BgMode::Off), ("unknown", BgMode::Off), ("backdrop", mode),
+        ] {
+            let payload = serde_json::json!({
+                "lines": [{"t": 0, "d": 5000, "x": "test"}],
+                "nebbiaTuning": {"behind": behind}
+            });
+            r.set_lyrics(&payload.to_string(), "", "", 0., 5000, false);
+            assert_eq!(r.effective_bg_mode(), expected, "{behind}");
+            assert_eq!(r.bg_mode, mode);
+        }
+        r.set_lyrics(LYRICS, "", "", 0., 25000, false);
+        assert_eq!(r.effective_bg_mode(), BgMode::Off);
+        r.set_mode(VisualMode::Classic);
+        assert_eq!(r.effective_bg_mode(), mode);
+        r.set_mode(VisualMode::Nebbia);
+    }
+}
+
+#[test]
+fn placeholder_clears_shared_uploads_but_still_reaches_private_layers() {
+    let mut r = renderer();
+    r.set_cover_art(vec![31, 29, 46, 254], 1, 1);
+    assert!(r.cached_cover.is_some() && r.pending_cover.is_some() && r.pending_cover_hdr.is_some());
+    r.set_cover_art(vec![31, 29, 46, 255], 1, 1);
+    r.set_bg_mode(BgMode::Off);
+    r.set_mode(VisualMode::Classic);
+    r.set_bg_mode(BgMode::Monet);
+    r.set_mode(VisualMode::Monet);
+    assert!(r.cached_cover.is_none() && r.pending_cover.is_none() && r.pending_cover_hdr.is_none());
+    for pending in [&r.pending_cover_monet, &r.pending_cover_cappella] {
+        let (rgba, w, h) = pending.as_ref().unwrap();
+        assert!(crate::modes::is_host_cover_placeholder(rgba, *w, *h));
+    }
+    r.set_cover_art([31, 29, 46, 255].repeat(4), 2, 2);
+    assert!(r.cached_cover.is_some() && r.pending_cover.is_some() && r.pending_cover_hdr.is_some());
+}
+
+#[test]
+#[ignore = "requires a Vulkan device"]
+fn shared_background_placeholder_restores_empty_pixels_on_swap_and_hdr() {
+    use crate::vulkan_test::{fidelity_target, readback_rgba};
+    let (device, queue, swap) = fidelity_target();
+    let hdr = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("background-hdr-readback"),
+        size: swap.size(),
+        format: wgpu::TextureFormat::Rgba16Float,
+        dimension: wgpu::TextureDimension::D2,
+        mip_level_count: 1,
+        sample_count: 1,
+        usage: swap.usage(),
+        view_formats: &[],
+    });
+    let placeholder = [31, 29, 46, 255];
+    for dst in [&swap, &hdr] {
+        let mut r = renderer();
+        let is_hdr = dst.format() == hdr.format();
+        let slot = if is_hdr { &mut r.upstream_bg_hdr } else { &mut r.upstream_bg };
+        *slot = Some(UpstreamBackgroundsEngine::new(&device, &queue, dst.format()));
+        let view = dst.create_view(&Default::default());
+        for mode in [BgMode::Latent, BgMode::Monet] {
+            for day in [false, true] {
+                let draw = |r: &mut FoliaRenderer| {
+                    let (bg, pending) = if is_hdr {
+                        (&mut r.upstream_bg_hdr, &mut r.pending_cover_hdr)
+                    } else {
+                        (&mut r.upstream_bg, &mut r.pending_cover)
+                    };
+                    let bg = bg.as_mut().unwrap();
+                    if let Some((rgba, w, h)) = pending.take() {
+                        bg.set_cover_art(&device, &queue, &rgba, w, h);
+                    }
+                    let mut enc = device.create_command_encoder(&Default::default());
+                    bg.render(&queue, &mut enc, &view, dst.width(), dst.height(), mode,
+                        0., &AudioFrame::SILENT, true, day);
+                    readback_rgba(&device, &queue, dst, enc)
+                };
+                let empty = draw(&mut r);
+                r.set_cover_art(vec![240, 30, 18, 255], 1, 1);
+                let art = draw(&mut r);
+                assert!(art != empty, "valid 1x1 cover was ignored");
+                r.set_cover_art(placeholder.to_vec(), 1, 1);
+                let cleared = draw(&mut r);
+                let bytes = dst.format().block_copy_size(None).unwrap() as usize;
+                let changed = empty.chunks_exact(bytes).zip(cleared.chunks_exact(bytes))
+                    .filter(|(a, b)| a != b).count();
+                eprintln!("{:?} {mode:?} day={day} cleared vs empty: {changed}/{}", dst.format(), dst.width() * dst.height());
+                assert_eq!(changed, 0);
+                r.set_cover_art(vec![240, 30, 18, 255], 1, 1);
+                assert!(art == draw(&mut r), "cover did not return after clearing");
+                // A direct engine upload must also respect the sentinel.
+                for bg in [&mut r.upstream_bg, &mut r.upstream_bg_hdr].into_iter().flatten() {
+                    bg.set_cover_art(&device, &queue, &placeholder, 1, 1);
+                }
+                assert!(empty == draw(&mut r), "direct clear retained artwork");
+            }
         }
     }
 }
@@ -95,7 +253,9 @@ fn tune_short_instrumental_clamps_sync_and_playback_to_host_duration() {
 
 fn draw(r: &mut FoliaRenderer) {
     let song = r.song.as_ref().or(r.tune_instrumental.as_ref()).unwrap();
-    r.stage.tune.tick(1. / 60., r.paused);
+    if r.mode == VisualMode::Tune {
+        r.stage.tune.tick(1. / 60., r.paused);
+    }
     r.stage.prepare(
         r.mode,
         song,

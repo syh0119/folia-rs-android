@@ -37,7 +37,7 @@ use crate::lumiere_upstream::compat::Size;
 use crate::lumiere_upstream::core::{Lyrics, SmartBeat, Theme};
 use crate::lyrics::LyricSong;
 #[cfg(any(target_os = "android", test))]
-pub(crate) use analysis::NebbiaAnalysis;
+pub(crate) use analysis::NebbiaInputs;
 use tuning::Values;
 
 /// All per-frame host inputs are borrowed, including any track-scoped analysis.
@@ -288,7 +288,7 @@ mod weather_tests {
     #[test]
     fn paused_seek_keeps_street_and_aquarium_on_the_scene_clock() {
         let lyrics = Lyrics::default();
-        let analysis = NebbiaAnalysis::from_payload(
+        let analysis = NebbiaInputs::from_payload(
             r#"{"nebbiaAnalysis":{"beats":[{"time":1.5,"downbeat":true}]}}"#,
         );
         for behind in ["night", "aquarium"] {

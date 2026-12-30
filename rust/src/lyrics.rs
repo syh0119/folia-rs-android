@@ -52,6 +52,8 @@ pub struct LyricSong {
     pub sonnet_seed: Option<String>,
     /// Optional Classic highlighting supplied by a caller; (phrase, CSS colour).
     pub classic_word_colors: Vec<(String, String)>,
+    /// Hide Miro's paper independently of the host's shared background choice.
+    pub miro_transparent: bool,
     pub source: folia_core::Lyrics,
     pub duration: f32,
     pub lines: Vec<LyricLine>,
@@ -317,7 +319,9 @@ pub(crate) fn revision() -> u64 {
 /// Preserve the player’s native timing and metadata.
 pub fn build_song_from_lrc(lrc: &str, duration_ms: u64) -> Option<LyricSong> {
     use folia_lyrics::{Format, ParagraphKind, ParagraphParams};
-    let (mut source, sonnet_seed, classic_word_colors, source_timing, row_starts) = if lrc.trim_start().starts_with('{') {
+    let ParsedPayload {
+        mut source, sonnet_seed, classic_word_colors, miro_transparent, source_timing, row_starts,
+    } = if lrc.trim_start().starts_with('{') {
         soda_lyrics(lrc)?
     } else {
         let format = lrc.lines().find_map(|s| {
@@ -328,7 +332,7 @@ pub fn build_song_from_lrc(lrc: &str, duration_ms: u64) -> Option<LyricSong> {
             Some(if rest.starts_with('(') { Format::Yrc }
                  else if rest.starts_with('<') { Format::Krc } else { Format::Qrc })
         }).unwrap_or_else(|| Format::detect(lrc));
-        (folia_lyrics::parse(format, lrc, "", ""), None, Vec::new(), Vec::new(), Vec::new())
+        ParsedPayload { source: folia_lyrics::parse(format, lrc, "", ""), ..Default::default() }
     };
     source.lines.retain(|l| l.start.is_finite() && l.end.is_finite() && l.end >= l.start);
     if source.lines.is_empty() { return None; }
@@ -368,11 +372,23 @@ pub fn build_song_from_lrc(lrc: &str, duration_ms: u64) -> Option<LyricSong> {
     if lines.len() != source.lines.len() { return None; }
     let end = lines.iter().map(|l| l.end).fold(0.0, f32::max);
     let duration = if duration_ms == 0 { end + 2.0 } else { duration_ms as f32 / 1000.0 };
-    Some(LyricSong { revision: revision(), row_starts, source_timing, sonnet_seed, classic_word_colors, source, duration: duration.max(0.5), lines })
+    Some(LyricSong {
+        revision: revision(), row_starts, source_timing, sonnet_seed, classic_word_colors,
+        miro_transparent, source, duration: duration.max(0.5), lines,
+    })
 }
 
 /// Consume SodaPulse's existing stage payload without rounding milliseconds through LRC.
-type ParsedPayload = (folia_core::Lyrics, Option<String>, Vec<(String, String)>, Vec<SourceTiming>, Vec<f64>);
+#[derive(Default)]
+struct ParsedPayload {
+    source: folia_core::Lyrics,
+    sonnet_seed: Option<String>,
+    classic_word_colors: Vec<(String, String)>,
+    miro_transparent: bool,
+    source_timing: Vec<SourceTiming>,
+    row_starts: Vec<f64>,
+}
+
 fn soda_lyrics(json: &str) -> Option<ParsedPayload> {
     use folia_core::{Line, Lyrics, Word};
     use serde_json::Value;
@@ -457,9 +473,19 @@ fn soda_lyrics(json: &str) -> Option<ParsedPayload> {
         details.push(SourceTiming { index, next, render_end, syllables });
         lines.push(line);
     }
-    Some((Lyrics { lines, word_timed: payload["wordTimed"].as_bool().unwrap_or(false),
-        title: payload["title"].as_str().map(str::to_owned),
-        artist: payload["artist"].as_str().map(str::to_owned) }, sonnet_seed, word_colors, details, row_starts))
+    Some(ParsedPayload {
+        source: Lyrics {
+            lines,
+            word_timed: payload["wordTimed"].as_bool().unwrap_or(false),
+            title: payload["title"].as_str().map(str::to_owned),
+            artist: payload["artist"].as_str().map(str::to_owned),
+        },
+        sonnet_seed,
+        classic_word_colors: word_colors,
+        miro_transparent: payload["miroTuning"]["transparent"].as_bool().unwrap_or(false),
+        source_timing: details,
+        row_starts,
+    })
 }
 
 #[cfg(test)]

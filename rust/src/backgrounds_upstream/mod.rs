@@ -3,7 +3,7 @@
 // Upstream Techuouo520/Folia-rust shared backgrounds (trimmed to requested 3 modes):
 // 0 = Off (暗场)
 // 1 = Latent (隐现): Paper mesh-gradient + 4x4 Bayer warp dither with cover-derived 6-color palette
-// 2 = Monet (莫奈): exact monet.wgsl with real album cover art (or live Latent canvas fallback) + 240s drift
+// 2 = Monet (莫奈): album cover with 240s drift, or the shader's gradient without artwork
 
 const LATENT_WGSL: &str = include_str!("shaders/latent.wgsl");
 const MONET_WGSL: &str = include_str!("shaders/monet.wgsl");
@@ -64,6 +64,22 @@ struct MonetUniforms {
     placement: [f32; 4],
 }
 
+// The bind group retains the texture. Drop it and its derived colours together.
+struct BackgroundCover {
+    bind: wgpu::BindGroup,
+    size: (u32, u32),
+    palette: [[f32; 4]; 6],
+}
+
+const DEFAULT_PALETTE: [[f32; 4]; 6] = [
+    [0.09, 0.11, 0.24, 1.0],
+    [0.24, 0.15, 0.36, 1.0],
+    [0.10, 0.22, 0.34, 1.0],
+    [0.42, 0.24, 0.22, 1.0],
+    [0.14, 0.16, 0.28, 1.0],
+    [0.32, 0.28, 0.48, 1.0],
+];
+
 pub struct UpstreamBackgroundsEngine {
     latent_pipe: wgpu::RenderPipeline,
     latent_canvas_pipe: wgpu::RenderPipeline,
@@ -73,16 +89,13 @@ pub struct UpstreamBackgroundsEngine {
     _canvas_tex: wgpu::Texture,
     canvas_view: wgpu::TextureView,
 
-    cover_tex: Option<wgpu::Texture>,
-    cover_size: (u32, u32),
-    cover_palette: [[f32; 4]; 6],
-    has_cover: bool,
+    cover: Option<BackgroundCover>,
 
     monet_bgl: wgpu::BindGroupLayout,
     monet_sampler: wgpu::Sampler,
     monet_pipe: wgpu::RenderPipeline,
     monet_buf: wgpu::Buffer,
-    monet_bind: wgpu::BindGroup,
+    canvas_bind: wgpu::BindGroup,
 
     // Monotonic integrated background clocks (never multiply large song_time by fluctuating audio_power!)
     elapsed: f64,
@@ -183,7 +196,7 @@ impl UpstreamBackgroundsEngine {
         let monet_mod = shader(device, "bg_monet", MONET_WGSL);
         let monet_pipe = fs_pipe(device, &monet_pl, &monet_mod, "vs", "fs", format, wgpu::BlendState::REPLACE);
         let monet_buf = uni_buf(device, "bg_monet_uni", std::mem::size_of::<MonetUniforms>() as u64);
-        let monet_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        let canvas_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("bg_monet_bg"),
             layout: &monet_bgl,
             entries: &[
@@ -193,15 +206,6 @@ impl UpstreamBackgroundsEngine {
             ],
         });
 
-        let default_palette: [[f32; 4]; 6] = [
-            [0.09, 0.11, 0.24, 1.0],
-            [0.24, 0.15, 0.36, 1.0],
-            [0.10, 0.22, 0.34, 1.0],
-            [0.42, 0.24, 0.22, 1.0],
-            [0.14, 0.16, 0.28, 1.0],
-            [0.32, 0.28, 0.48, 1.0],
-        ];
-
         Self {
             latent_pipe,
             latent_canvas_pipe,
@@ -209,26 +213,32 @@ impl UpstreamBackgroundsEngine {
             latent_bind,
             _canvas_tex: canvas_tex,
             canvas_view,
-            cover_tex: None,
-            cover_size: (640, 360),
-            cover_palette: default_palette,
-            has_cover: false,
+            cover: None,
             monet_bgl,
             monet_sampler: linear_sampler,
             monet_pipe,
             monet_buf,
-            monet_bind,
+            canvas_bind,
             elapsed: 0.0,
             motion: Default::default(),
             drift: Default::default(),
         }
     }
 
+    pub(crate) fn clear_cover(&mut self) {
+        self.cover = None;
+    }
+
     pub fn set_cover_art(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, rgba: &[u8], width: u32, height: u32) {
+        if crate::modes::is_host_cover_placeholder(rgba, width, height) {
+            self.clear_cover();
+            return;
+        }
         if width == 0 || height == 0 || rgba.len() < (width * height * 4) as usize {
             return;
         }
         // Sample 6 balanced points from the album cover for Latent (隐现) mesh palette
+        let mut palette = [[0.0; 4]; 6];
         let coords = [(0.2, 0.2), (0.8, 0.2), (0.5, 0.5), (0.2, 0.8), (0.8, 0.8), (0.5, 0.25)];
         for (slot, (fx, fy)) in coords.into_iter().enumerate() {
             let x = ((width as f32 * fx) as u32).min(width - 1);
@@ -237,7 +247,7 @@ impl UpstreamBackgroundsEngine {
             let r = (rgba[idx] as f32 / 255.0).clamp(0.06, 0.92);
             let g = (rgba[idx + 1] as f32 / 255.0).clamp(0.06, 0.92);
             let b = (rgba[idx + 2] as f32 / 255.0).clamp(0.06, 0.92);
-            self.cover_palette[slot] = [r, g, b, 1.0];
+            palette[slot] = [r, g, b, 1.0];
         }
 
         let tex = device.create_texture(&wgpu::TextureDescriptor {
@@ -266,7 +276,7 @@ impl UpstreamBackgroundsEngine {
             wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
         );
         let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
-        self.monet_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("bg_monet_cover_bg"),
             layout: &self.monet_bgl,
             entries: &[
@@ -275,9 +285,7 @@ impl UpstreamBackgroundsEngine {
                 wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&self.monet_sampler) },
             ],
         });
-        self.cover_tex = Some(tex);
-        self.cover_size = (width, height);
-        self.has_cover = true;
+        self.cover = Some(BackgroundCover { bind, size: (width, height), palette });
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -309,11 +317,13 @@ impl UpstreamBackgroundsEngine {
         let bg = if daylight { rgba(light.background) } else { [0.035, 0.035, 0.045, 1.0] };
         let primary = if daylight { rgba(light.primary) } else { [0.95, 0.95, 0.96, 1.0] };
         // Daylight follows upstream Latent's cover-theme color resolution.
-        let day_primary = if self.has_cover { self.cover_palette[0] } else { rgba(light.secondary) };
-        let day_secondary = if self.has_cover { self.cover_palette[1] } else { primary };
+        let cover = self.cover.as_ref();
+        let palette = cover.map_or(&DEFAULT_PALETTE, |art| &art.palette);
+        let day_primary = if cover.is_some() { palette[0] } else { rgba(light.secondary) };
+        let day_secondary = if cover.is_some() { palette[1] } else { primary };
         let day_mesh = [day_primary, day_secondary,
-            if self.has_cover { self.cover_palette[2] } else { day_primary },
-            if self.has_cover { self.cover_palette[3] } else { day_secondary },
+            if cover.is_some() { palette[2] } else { day_primary },
+            if cover.is_some() { palette[3] } else { day_secondary },
             bg, rgba(light.accent)];
         let w = width as f32;
         let h = height as f32;
@@ -341,7 +351,7 @@ impl UpstreamBackgroundsEngine {
             dither_back: bg,
             dither_front: if daylight { day_primary } else { [0.85, 0.78, 0.96, 1.0] },
             overlay_color: bg,
-            mesh: if daylight { day_mesh } else { self.cover_palette },
+            mesh: if daylight { day_mesh } else { *palette },
         };
 
         match mode {
@@ -355,7 +365,7 @@ impl UpstreamBackgroundsEngine {
                 rpass.draw(0..3, 0..1);
             }
             BgMode::Monet => {
-                if !self.has_cover {
+                if cover.is_none() {
                     let cu = make_latent(640.0, 360.0, true);
                     queue.write_buffer(&self.latent_buf, 0, bytemuck::bytes_of(&cu));
                     let mut cpass = clear_pass(encoder, &self.canvas_view, "bg_monet_src", wgpu::Color::BLACK);
@@ -364,18 +374,18 @@ impl UpstreamBackgroundsEngine {
                     cpass.draw(0..3, 0..1);
                 }
                 let [dx, dy, sc] = self.drift.at(self.elapsed, 0.5);
-                let (cw, ch) = if self.has_cover { self.cover_size } else { (640, 360) };
+                let (cw, ch) = cover.map_or((640, 360), |art| art.size);
                 let mu = MonetUniforms {
                     size: [w, h, cw as f32, ch as f32],
                     drift: [dx, dy, sc, 0.74],
                     background: bg, primary,
-                    accent: if daylight { rgba(light.accent) } else { self.cover_palette[3] },
-                    placement: [0.0, 0.0, 0.0, f32::from(self.has_cover)],
+                    accent: if daylight { rgba(light.accent) } else { palette[3] },
+                    placement: [0.0, 0.0, 0.0, f32::from(cover.is_some())],
                 };
                 queue.write_buffer(&self.monet_buf, 0, bytemuck::bytes_of(&mu));
                 let mut rpass = clear_pass(encoder, target, "bg_monet_pass", wgpu::Color::BLACK);
                 rpass.set_pipeline(&self.monet_pipe);
-                rpass.set_bind_group(0, &self.monet_bind, &[]);
+                rpass.set_bind_group(0, cover.map_or(&self.canvas_bind, |art| &art.bind), &[]);
                 rpass.draw(0..3, 0..1);
             }
         }

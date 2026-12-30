@@ -57,7 +57,7 @@ if (mode >= 0) {
 | 尺寸变化或画面销毁 | 用 `nativeSurfaceChanged(widthPx, heightPx)` 更新尺寸。销毁时调用 `nativeSurfaceDestroyed()`，更换 Surface 后重新绑定。 |
 | 切歌、跳转或暂停 | 切歌时用 `nativeSetLyrics` 替换歌词。播放期间及跳转、暂停和恢复时用 `nativeSyncPlayback(positionMs, playing)` 同步。 |
 | 更换样式或背景 | `nativeModeId` 对未知名称返回 `-1`，由应用选择回退方式。`nativeSetBgMode` 接受 0（关闭）、1（Latent）、2（Monet）。部分样式使用自己的背景。 |
-| 输入音频或封面 | `nativePushPcm` 每次接收 512 个单声道 `float` 样本。`nativeSetCoverArt` 接收紧密排列的 RGBA8 字节，长度为宽 × 高 × 4。 |
+| 输入音频或封面 | `nativePushPcm` 每次接收 512 个单声道 `float` 样本。`nativeSetCoverArt` 接收紧密排列的 RGBA8 字节，长度为宽 × 高 × 4。传入 1×1 的 `[31, 29, 46, 255]` 可清空封面，其他 1×1 图片仍按有效封面处理。 |
 | 查看渲染状态 | `nativePollStats()` 依次返回帧率、帧耗时（毫秒）、进度（秒）、曲长（秒）、样式 ID 和暂停标记。`nativePresentedFrames()` 累计实际提交显示的帧数。 |
 
 ## 歌词数据
@@ -85,7 +85,8 @@ if (mode >= 0) {
 - **流光（Lumiere）** 按行判断文字方向，保留词内排版和逐词时间。可在 JSON 顶层添加 `"wordColors":[{"word":"晨光","color":"#cd4035"}]` 指定词色。
 - **商籁（Sonnet）** 用歌词和 `sonnetSeed` 决定镜头。重放同一组镜头时保持两者一致，默认种子为 `sonnet`。
 - **绘光（Classic）** 可从歌词 JSON 的 `title` 和 `artist` 读取片尾信息。播放结束时，应用可以直接切歌。
-- **雾笺（Nebbia）** 可用 PCM 的频段能量驱动画面。暂停时环境动画冻结，跳转或更换主题会触发重绘。
+- **米偌（Miro）** 默认绘制纸面和波纹，跳过共享背景。要隐藏纸面和波纹，在歌词 JSON 顶层添加 `"miroTuning":{"transparent":true}`。此时显示 `nativeSetBgMode` 选定的隐现或莫奈，关闭共享背景时显示日夜主题底色。新歌词未指定该选项时恢复纸面。
+- **雾笺（Nebbia）** 默认绘制自己的街景。要让窗外显示共享背景，在歌词 JSON 顶层添加 `"nebbiaTuning":{"behind":"backdrop"}`，并通过 `nativeSetBgMode` 选用隐现或莫奈。关闭共享背景或下一次传入的歌词未指定此选项时，恢复街景。可用 PCM 的频段能量驱动画面。暂停时环境动画冻结，跳转或更换主题会触发重绘。
 
 若已有节拍、鼓点或人声分析结果，可在保留 `lines` 的同时添加以下顶层字段。三类数据均可独立省略。
 

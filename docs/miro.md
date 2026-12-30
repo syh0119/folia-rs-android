@@ -4,7 +4,9 @@
 
 ## 实现和结论
 
-[原生模块](../rust/src/miro_upstream/mod.rs) 实现米偌纸面、双圆心渐变、三十六条正弦波、题头与序号、作者和分割线、逐字书写、关键词颜色、进出场抬升与缩放，以及译文题注。按上游行级二分选择页面，保留空行原序号、下一行截止时间和行级估算词时序。逐字路径优先使用嵌入的 AnimCJK 中线遮罩，缺少中线时回退到字体骨架淡入。本次以默认配置为准，雪夜、译文互换、透明纸面、多译文轨道、独立 keywordColors / themeColorMix、完整 CSS 颜色及可选手势未覆盖。
+[原生模块](../rust/src/miro_upstream/mod.rs) 实现米偌纸面、双圆心渐变、三十六条正弦波、题头与序号、作者和分割线、逐字书写、关键词颜色、进出场抬升与缩放，以及译文题注。按上游行级二分选择页面，保留空行原序号、下一行截止时间和行级估算词时序。逐字路径优先使用嵌入的 AnimCJK 中线遮罩，缺少中线时回退到字体骨架淡入。雪夜、译文互换、多译文轨道、独立 keywordColors / themeColorMix、完整 CSS 颜色及可选手势未覆盖。
+
+透明开关遵循 Folia 的[配置规则](https://github.com/chthollyphile/folia-major/blob/345a61e5d58bcd9494c9e4443647742aecf493b2/src/components/visualizer/miro/tuning.ts#L22-L31)、[背景选择](https://github.com/chthollyphile/folia-major/blob/345a61e5d58bcd9494c9e4443647742aecf493b2/src/components/visualizer/miro/entry.tsx#L30-L33)和[纸面绘制逻辑](https://github.com/chthollyphile/folia-major/blob/345a61e5d58bcd9494c9e4443647742aecf493b2/src/components/visualizer/miro/VisualizerMiro.tsx#L63-L71)。默认保留纸面，跳过共享背景绘制和封面上传，并保留全局背景选择。歌词 JSON 顶层的 `"miroTuning":{"transparent":true}` 会隐藏渐变和波纹，保留题头、歌词与译文。共享背景关闭时，Android 使用当前主题底色。切换样式再切回时保留开关，换入新歌词时只有布尔值 `true` 才启用透明。
 
 Rust MCP 只对 `miroPage`、`resolveWriteWindowEnd` 和 `miroTiming` 的纯数据函数建立独立 scaffold。桥没有启用，也没有改动原始记录。参考工具实际调用上游 Canvas 排版和 `VisualizerMiro` effect，笔画源为空，因此参考帧对应上游的字体淡入回退路径。另有 `miro-ink` Vulkan 测试等待嵌入的“光”笔画中线，关闭淡入回退并检查真实笔画遮罩四边形，结果通过，但没有把真实笔画帧冒充为同源像素对照。
 

@@ -1,9 +1,11 @@
-//! Optional, track-scoped analysis supplied by the host. Nothing here invents beats from FFT peaks.
+//! Track-scoped backdrop selection and optional audio analysis supplied by the host.
 use crate::lumiere_upstream::core::{BeatEvent, DrumHits, SmartBeat, VocalEnvelope};
 use serde_json::Value;
 
 #[derive(Default)]
-pub(crate) struct NebbiaAnalysis {
+pub(crate) struct NebbiaInputs {
+    /// Folia's nebbiaBehind.ts only opts in to the shared layer for "backdrop".
+    pub(crate) backdrop: bool,
     beats: Option<Vec<BeatEvent>>,
     drums: Option<DrumHits>,
     vocal: Option<VocalEnvelope>,
@@ -26,21 +28,20 @@ fn strength(v: &Value) -> Option<f32> {
     db(v).filter(|x| (0.0..=1.0).contains(x))
 }
 
-impl NebbiaAnalysis {
+impl NebbiaInputs {
     /// Parse once when replacing lyrics. Missing or malformed individual tracks use the unanalysed fallback.
     pub(crate) fn from_payload(payload: &str) -> Self {
         if payload.len() > 8 * 1024 * 1024
             || !payload.trim_start().starts_with('{')
-            || !payload.contains("\"nebbiaAnalysis\"")
+            || !(payload.contains("\"nebbiaAnalysis\"") || payload.contains("\"nebbiaTuning\""))
         {
             return Self::default();
         }
         let Ok(doc) = serde_json::from_str::<Value>(payload) else {
             return Self::default();
         };
-        let Some(a) = doc.get("nebbiaAnalysis").filter(|v| v.is_object()) else {
-            return Self::default();
-        };
+        let backdrop = doc["nebbiaTuning"]["behind"].as_str() == Some("backdrop");
+        let a = &doc["nebbiaAnalysis"];
         let beats = rows(a, "beats", 65_536).and_then(|items| {
             let mut events = Vec::with_capacity(items.len());
             let mut prev = -1.;
@@ -111,6 +112,7 @@ impl NebbiaAnalysis {
             })
         });
         Self {
+            backdrop,
             beats,
             drums,
             vocal,
@@ -139,7 +141,7 @@ mod tests {
         "vocal":{"fps":50,"from":10,"top":-17,"db":[-50,-18],"onsets":[11]}}}"#;
     #[test]
     fn analysis_is_track_owned_and_uses_seconds_and_absolute_vocal_frames() {
-        let a = NebbiaAnalysis::from_payload(DOC);
+        let a = NebbiaInputs::from_payload(DOC);
         let first = a.at(1.45);
         assert_eq!(first.heard, 1.45);
         assert!(first.beats.unwrap()[0].downbeat);
@@ -159,20 +161,20 @@ mod tests {
             "{}",
             r#"{"nebbiaAnalysis":{"drums":[{"time":1,"strength":2,"kind":0}]}}"#,
         ] {
-            let a = NebbiaAnalysis::from_payload(payload);
+            let a = NebbiaInputs::from_payload(payload);
             let frame = a.at(12.3);
             assert!(frame.drums.is_none() && frame.beats.is_none() && frame.vocal.is_none());
             assert_eq!(frame.bump_strength, 0.);
             assert_eq!(frame.rain_strength, 1.);
         }
-        let a = NebbiaAnalysis::from_payload(&DOC.replace("[11]", "[5]"));
+        let a = NebbiaInputs::from_payload(&DOC.replace("[11]", "[5]"));
         assert!(a.at(1.).vocal.is_none());
         assert!(a.at(1.).drums.is_some());
     }
 
     #[test]
     fn real_kick_fires_once_not_on_paused_redraw_or_backward_seek() {
-        let a = NebbiaAnalysis::from_payload(DOC);
+        let a = NebbiaInputs::from_payload(DOC);
         let colors =
             super::super::palette::palette(&crate::lumiere_upstream::core::Theme::MIDNIGHT, false);
         let values = super::super::tuning::Values::default();

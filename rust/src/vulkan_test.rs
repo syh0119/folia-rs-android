@@ -167,7 +167,8 @@ fn player_pipelines_render_after_seek() {
 pub(super) fn readback_rgba(device: &wgpu::Device, queue: &wgpu::Queue, dst: &wgpu::Texture,
                  mut enc: wgpu::CommandEncoder) -> Vec<u8> {
     let size = dst.size();
-    let stride = (size.width * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+    let row_bytes = size.width * dst.format().block_copy_size(None).unwrap();
+    let stride = row_bytes.next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
     let buf = device.create_buffer(&wgpu::BufferDescriptor {
         label: None, size: u64::from(stride * size.height), mapped_at_creation: false,
         usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
@@ -182,7 +183,7 @@ pub(super) fn readback_rgba(device: &wgpu::Device, queue: &wgpu::Queue, dst: &wg
     slice.map_async(wgpu::MapMode::Read, |r| r.unwrap());
     device.poll(wgpu::PollType::Wait).unwrap();
     let bytes = slice.get_mapped_range().chunks_exact(stride as usize)
-        .flat_map(|row| row[..size.width as usize * 4].iter().copied()).collect();
+        .flat_map(|row| row[..row_bytes as usize].iter().copied()).collect();
     buf.unmap();
     bytes
 }
@@ -192,7 +193,7 @@ pub(super) fn readback_rgba(device: &wgpu::Device, queue: &wgpu::Queue, dst: &wg
 fn nebbia_composes_actual_cover_and_freezes_until_a_paused_seek() {
     use crate::backgrounds_upstream::{BgMode, UpstreamBackgroundsEngine};
     use crate::lumiere_upstream::core::Theme;
-    use crate::nebbia_upstream::{NebbiaAnalysis, NebbiaState};
+    use crate::nebbia_upstream::{NebbiaInputs, NebbiaState};
     let (device, queue, dst) = fidelity_target();
     let target = dst.create_view(&Default::default());
     let (w,h) = (dst.width(), dst.height());
@@ -205,7 +206,7 @@ fn nebbia_composes_actual_cover_and_freezes_until_a_paused_seek() {
         r#"{"lines":[{"x":"星光","t":40000,"d":3000}]}"#, 70000
     ).unwrap();
     crate::nebbia_upstream::wait_for_ink(&song.source);
-    let analysis = NebbiaAnalysis::default();
+    let analysis = NebbiaInputs::default();
     let mut draw = |t: f32, mode, day, cover: [u8; 4], vocal, paused| {
         let theme = Theme::for_options(MotionOptions { daylight: day, ..Default::default() });
         let mut enc = device.create_command_encoder(&Default::default());

@@ -4,10 +4,11 @@ mod math;
 mod paper;
 mod pen;
 use crate::{
+    fonts::GlyphAtlas,
     nebbia_upstream::{Ink, start_stroke_load},
     stage::{Frame, Text, timeline},
 };
-use cosmic_text::Family;
+use cosmic_text::{Attrs, CacheKeyFlags, Family, Style};
 use glam::{Vec3, vec2};
 use std::sync::Arc;
 use unicode_segmentation::UnicodeSegmentation;
@@ -35,6 +36,23 @@ pub struct Miro {
     pen: pen::Pen,
     #[cfg(test)]
     pub(crate) force_fade: bool,
+}
+
+// The Android font set may have no italic face, and Georgia Italic lacks CJK.
+// Keep native italics when available, otherwise slant the regular serif glyphs.
+fn italic_text(atlas: &mut GlyphAtlas, text: &str, family: Family<'_>) -> Text {
+    let attrs = Attrs::new().family(family).style(Style::Italic);
+    if !atlas.font_system.get_font_matches(&attrs).is_empty() {
+        let shaped = Text::shape(atlas, text, family, 400, true);
+        if !shaped.glyphs.is_empty() && shaped.glyphs.iter().all(|g| g.key.glyph_id != 0) {
+            return shaped;
+        }
+    }
+    let mut shaped = Text::new(atlas, text, true, 400);
+    for glyph in &mut shaped.glyphs {
+        glyph.key.flags.insert(CacheKeyFlags::FAKE_ITALIC);
+    }
+    shaped
 }
 
 fn prepare(f: &mut Frame<'_>, index: Option<usize>, key: (u64, usize, bool)) -> Page {
@@ -67,7 +85,7 @@ fn prepare(f: &mut Frame<'_>, index: Option<usize>, key: (u64, usize, bool)) -> 
             500,
             false,
         ),
-        Text::shape(f.atlas, &format!("{:02}", key.1), italic, 400, true),
+        italic_text(f.atlas, &format!("{:02}", key.1), italic),
         Text::shape(
             f.atlas,
             src.artist.as_deref().unwrap_or(""),
@@ -99,7 +117,7 @@ fn prepare(f: &mut Frame<'_>, index: Option<usize>, key: (u64, usize, bool)) -> 
         .as_deref()
         .map(str::trim)
         .filter(|s| s.chars().any(char::is_alphanumeric))
-        .map(|s| Text::shape(f.atlas, s, italic, 400, true));
+        .map(|s| italic_text(f.atlas, s, italic));
     let cues = timeline(f.song, i, f.palette.primary);
     let timed = data.map_or(src.word_timed, |d| !d.syllables.is_empty());
     let colors = colors::colors(&l.text, &f.song.classic_word_colors, f.palette.primary);
@@ -151,7 +169,9 @@ pub(crate) fn active_line_index(song: &crate::lyrics::LyricSong, t: f64) -> Opti
 impl Miro {
     pub fn draw(&mut self, f: &mut Frame<'_>) {
         start_stroke_load();
-        paper::draw(f);
+        if !f.song.miro_transparent {
+            paper::draw(f);
+        }
         let t = f.seconds();
         let index = active_line_index(f.song, t);
         let row = if f.song.row_starts.is_empty() {
@@ -253,8 +273,64 @@ impl Miro {
 
 #[cfg(test)]
 mod tests {
-    use super::active_line_index;
+    use super::{CacheKeyFlags, Family, GlyphAtlas, Style, active_line_index, italic_text};
     use crate::lyrics::build_song_from_lrc;
+
+    #[test]
+    fn page_number_keeps_its_slant_without_an_italic_font() {
+        let mut atlas = GlyphAtlas::for_migrated_styles();
+        let db = atlas.font_system.db_mut();
+        let remove: Vec<_> = db
+            .faces()
+            .filter(|face| face.style != Style::Normal || face.post_script_name.contains("Emoji"))
+            .map(|face| face.id)
+            .collect();
+        for id in remove {
+            db.remove_face(id);
+        }
+        let number = italic_text(&mut atlas, "04", Family::Serif);
+        assert_eq!(number.glyphs.len(), 2);
+        for glyph in number.glyphs {
+            assert_ne!(glyph.key.glyph_id, 0);
+            assert!(glyph.key.flags.contains(CacheKeyFlags::FAKE_ITALIC));
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a system font with Chinese glyphs"]
+    fn chinese_caption_survives_the_switch_to_english_lyrics() {
+        use crate::{
+            modes::{MotionOptions, VisualMode},
+            stage::Stage,
+        };
+
+        let song = build_song_from_lrc(include_str!("../../tests/lyrics.json"), 25_000).unwrap();
+        let mut atlas = GlyphAtlas::for_migrated_styles();
+        let mut stage = Stage::default();
+        let mut quads = Vec::new();
+        for time in [8.16, 10.5] {
+            stage.prepare(
+                VisualMode::Miro,
+                &song,
+                time,
+                MotionOptions {
+                    translation: true,
+                    ..Default::default()
+                },
+                768.,
+                432.,
+                &folia_core::AudioFrame::SILENT,
+                &mut atlas,
+                &mut quads,
+            );
+            let caption = stage.miro.page.as_ref().unwrap().caption.as_ref().unwrap();
+            assert!(!caption.glyphs.is_empty());
+            assert!(
+                caption.glyphs.iter().all(|g| g.key.glyph_id != 0),
+                "missing caption glyph at {time}s"
+            );
+        }
+    }
 
     #[test]
     fn page_selection_respects_empty_rows_and_long_gaps() {

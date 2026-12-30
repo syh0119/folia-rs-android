@@ -59,6 +59,7 @@ pub(crate) fn instrumental(payload: &str, duration_ms: u64) -> Option<crate::lyr
         source_timing: vec![],
         row_starts: vec![],
         classic_word_colors: vec![],
+        miro_transparent: false,
         lines: vec![],
     })
 }

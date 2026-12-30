@@ -113,7 +113,7 @@ fn capture_six_reference_frames() {
                     energy: 0.9,
                     see_through: false,
                     daylight: false,
-                    smart: NebbiaAnalysis::default().at(time),
+                    smart: NebbiaInputs::default().at(time),
                     voice: &mut Default::default(),
                     motion: &mut Default::default(),
                 },

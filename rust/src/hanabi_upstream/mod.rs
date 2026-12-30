@@ -140,6 +140,7 @@ impl UpstreamHanabiEngine {
                     source_timing: Vec::new(),
                     sonnet_seed: None,
                     classic_word_colors: Vec::new(),
+                    miro_transparent: false,
                     source: Default::default(),
                     duration: 1.0,
                     lines: Vec::new(),

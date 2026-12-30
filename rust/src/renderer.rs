@@ -18,7 +18,7 @@ use crate::classic::build_classic_frame;
 use crate::lumiere_upstream::UpstreamLumiereEngine;
 use crate::lyrics::{build_song_from_lrc, LyricSong};
 use crate::lumiere_upstream::core::Theme;
-use crate::nebbia_upstream::{NebbiaAnalysis, NebbiaState, UpstreamNebbiaEngine};
+use crate::nebbia_upstream::{NebbiaInputs, NebbiaState, UpstreamNebbiaEngine};
 use crate::hanabi_upstream::UpstreamHanabiEngine;
 use crate::machi_upstream::UpstreamMachiEngine;
 use crate::metaphor_upstream::UpstreamMetaphorEngine;
@@ -382,7 +382,7 @@ pub struct FoliaRenderer {
     song: Option<LyricSong>,
     diorama_instrumental: Option<LyricSong>,
     tune_instrumental: Option<LyricSong>,
-    nebbia_analysis: NebbiaAnalysis,
+    nebbia_inputs: NebbiaInputs,
     quads_scratch: Vec<QuadInstance>,
     upstream_lumiere: Option<UpstreamLumiereEngine>,
     upstream_nebbia: Option<UpstreamNebbiaEngine>,
@@ -448,7 +448,7 @@ impl FoliaRenderer {
             diorama_instrumental: None,
             tune_instrumental: None,
             stage: Default::default(),
-            nebbia_analysis: NebbiaAnalysis::default(),
+            nebbia_inputs: NebbiaInputs::default(),
             quads_scratch: Vec::with_capacity(2048),
             upstream_lumiere: None,
             upstream_nebbia: None,
@@ -498,10 +498,20 @@ impl FoliaRenderer {
         }
         let rgba = std::sync::Arc::new(rgba);
         let cover = (rgba, width, height);
-        self.cached_cover = Some(cover.clone());
-        self.pending_cover_hdr = Some(cover.clone());
+        // The portrait and Cappella consume their own clear events on the next draw.
         self.pending_cover_monet = Some(cover.clone());
         self.pending_cover_cappella = Some(cover.clone());
+        if crate::modes::is_host_cover_placeholder(&cover.0, width, height) {
+            self.cached_cover = None;
+            self.pending_cover = None;
+            self.pending_cover_hdr = None;
+            for bg in [&mut self.upstream_bg, &mut self.upstream_bg_hdr].into_iter().flatten() {
+                bg.clear_cover();
+            }
+            return;
+        }
+        self.cached_cover = Some(cover.clone());
+        self.pending_cover_hdr = Some(cover.clone());
         self.pending_cover = Some(cover);
     }
 
@@ -588,11 +598,12 @@ impl FoliaRenderer {
         }
     }
 
-    // These four entries declare background: false in folia-major. Remember
-    // the host preference so switching back restores it without another JNI call.
+    // Apply Folia's per-style policy without overwriting the host preference.
     fn effective_bg_mode(&self) -> BgMode {
         match self.mode {
             VisualMode::Still | VisualMode::Machi | VisualMode::Metaphor | VisualMode::Tune => BgMode::Off,
+            VisualMode::Nebbia if !self.nebbia_inputs.backdrop => BgMode::Off,
+            VisualMode::Miro if self.song.as_ref().is_none_or(|song| !song.miro_transparent) => BgMode::Off,
             _ => self.bg_mode,
         }
     }
@@ -730,8 +741,11 @@ impl FoliaRenderer {
         self.upstream_bg_hdr = None;
         self.pending_cover = self.cached_cover.clone();
         self.pending_cover_hdr = self.cached_cover.clone();
-        self.pending_cover_monet = self.cached_cover.clone();
-        self.pending_cover_cappella = self.cached_cover.clone();
+        // Preserve any queued clear across surface loss: the portrait GPU state survives.
+        if self.cached_cover.is_some() {
+            self.pending_cover_monet = self.cached_cover.clone();
+            self.pending_cover_cappella = self.cached_cover.clone();
+        }
     }
 
     pub fn song_duration(&self) -> f32 {
@@ -764,7 +778,7 @@ impl FoliaRenderer {
         } else { None };
         self.tune_instrumental = self.diorama_instrumental.as_ref().map(crate::tune_upstream::instrumental);
         if let Some(song) = &mut self.song { song.fill_track_labels(title, artist); }
-        self.nebbia_analysis = NebbiaAnalysis::from_payload(lyrics);
+        self.nebbia_inputs = NebbiaInputs::from_payload(lyrics);
         self.stage.tune.settings = crate::tune_upstream::Settings::parse(lyrics);
         self.analyser.reset();
         self.audio_env.reset();
@@ -970,7 +984,7 @@ impl FoliaRenderer {
                     self.options.font_scale,
                     NebbiaState {
                         theme: &theme, daylight: self.options.daylight, shared_background: has_custom_bg,
-                        paused: self.paused, smart: self.nebbia_analysis.at(f64::from(t)),
+                        paused: self.paused, smart: self.nebbia_inputs.at(f64::from(t)),
                     },
                 );
                 TranslationLayer::append(&mut gpu.translation, &gpu.device, &gpu.queue, &mut encoder,
@@ -1120,10 +1134,11 @@ impl FoliaRenderer {
                 let mut encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
                     label: Some(enc_label),
                 });
-                let has_custom_bg = bg_mode != BgMode::Off;
-                render_shared_swap_background(gpu, &mut self.upstream_bg, &mut self.pending_cover,
-                    &mut encoder, &swap_view, targets.width, targets.height, bg_mode,
-                    if self.paused { 0.0 } else { dt }, &audio, self.paused, self.options);
+                let has_custom_bg = render_shared_swap_background(
+                    gpu, &mut self.upstream_bg, &mut self.pending_cover, &mut encoder, &swap_view,
+                    targets.width, targets.height, bg_mode, if self.paused { 0.0 } else { dt },
+                    &audio, self.paused, self.options,
+                );
                 {
                     let load_op = if has_custom_bg {
                         wgpu::LoadOp::Load

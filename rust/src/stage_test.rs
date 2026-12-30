@@ -261,6 +261,38 @@ fn readback(mode: VisualMode, name: &str, subtitle: bool, force_fade: bool, requ
         let restored = draw(&song, t, false, sample(t), false);
         assert!(restored == first, "restore {mode:?} {w}x{h}");
         let day = draw(&song, t, false, sample(t), true);
+        if mode == VisualMode::Miro {
+            let mut payload: serde_json::Value = serde_json::from_str(TEST).unwrap();
+            payload["miroTuning"] = serde_json::json!({"transparent": true});
+            let transparent = build_song_from_lrc(&payload.to_string(), duration).unwrap();
+            for (daylight, paper) in [(false, &first), (true, &day)] {
+                let overlay = draw(&transparent, t, false, sample(t), daylight);
+                // With shared layers off, the strip between the lyric and footer
+                // must show only the clear colour, including where the waves were.
+                let bg = crate::stage::Palette::new(daylight).bg;
+                let [r, g, b] = (bg * 255.).round().to_array().map(|c| c as u8);
+                let row = |y: u32| (y * w * 4) as usize;
+                let strip = row(h * 7 / 10)..row(h * 8 / 10);
+                assert!(
+                    overlay[strip.clone()]
+                        .chunks_exact(4)
+                        .all(|p| p == [r, g, b, 255]),
+                    "paper visible in transparent Miro {w}x{h} daylight={daylight}"
+                );
+                assert!(
+                    overlay[strip.clone()] != paper[strip],
+                    "paper missing by default"
+                );
+                assert!(
+                    overlay != draw(&transparent, t, true, sample(t), daylight),
+                    "transparent Miro lost its subtitle"
+                );
+                assert!(
+                    draw(&song, t, false, sample(t), daylight) == *paper,
+                    "failed to restore paper"
+                );
+            }
+        }
         let overview = draw(&song, 18., false, sample(18.), false);
         drop(draw);
         let [first, next, day, overview] =
