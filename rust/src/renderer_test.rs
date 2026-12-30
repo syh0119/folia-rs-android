@@ -164,12 +164,21 @@ fn shared_background_placeholder_restores_empty_pixels_on_swap_and_hdr() {
                     readback_rgba(&device, &queue, dst, enc)
                 };
                 let empty = draw(&mut r);
+                let bytes = dst.format().block_copy_size(None).unwrap() as usize;
+                if mode == BgMode::Monet {
+                    assert!(empty.chunks_exact(bytes).any(|p| p != &empty[..bytes]), "missing Monet gradient");
+                    // Daylight uses the same accent with or without artwork. A transparent
+                    // poster exposes the gradient and readability overlay in the cover shader.
+                    if day {
+                        r.set_cover_art(vec![240, 30, 18, 0], 1, 1);
+                        assert!(empty == draw(&mut r), "Monet gradient differs between pipelines");
+                    }
+                }
                 r.set_cover_art(vec![240, 30, 18, 255], 1, 1);
                 let art = draw(&mut r);
                 assert!(art != empty, "valid 1x1 cover was ignored");
                 r.set_cover_art(placeholder.to_vec(), 1, 1);
                 let cleared = draw(&mut r);
-                let bytes = dst.format().block_copy_size(None).unwrap() as usize;
                 let changed = empty.chunks_exact(bytes).zip(cleared.chunks_exact(bytes))
                     .filter(|(a, b)| a != b).count();
                 eprintln!("{:?} {mode:?} day={day} cleared vs empty: {changed}/{}", dst.format(), dst.width() * dst.height());

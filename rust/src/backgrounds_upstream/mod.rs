@@ -82,12 +82,8 @@ const DEFAULT_PALETTE: [[f32; 4]; 6] = [
 
 pub struct UpstreamBackgroundsEngine {
     latent_pipe: wgpu::RenderPipeline,
-    latent_canvas_pipe: wgpu::RenderPipeline,
     latent_buf: wgpu::Buffer,
     latent_bind: wgpu::BindGroup,
-
-    _canvas_tex: wgpu::Texture,
-    canvas_view: wgpu::TextureView,
 
     cover: Option<BackgroundCover>,
 
@@ -95,7 +91,8 @@ pub struct UpstreamBackgroundsEngine {
     monet_sampler: wgpu::Sampler,
     monet_pipe: wgpu::RenderPipeline,
     monet_buf: wgpu::Buffer,
-    canvas_bind: wgpu::BindGroup,
+    monet_gradient_pipe: wgpu::RenderPipeline,
+    monet_gradient_bind: wgpu::BindGroup,
 
     // Monotonic integrated background clocks (never multiply large song_time by fluctuating audio_power!)
     elapsed: f64,
@@ -113,19 +110,6 @@ impl UpstreamBackgroundsEngine {
             min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
-
-        let canvas_format = wgpu::TextureFormat::Rgba8Unorm;
-        let canvas_tex = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("bg_live_canvas"),
-            size: wgpu::Extent3d { width: 640, height: 360, depth_or_array_layers: 1 },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: canvas_format,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
-            view_formats: &[],
-        });
-        let canvas_view = canvas_tex.create_view(&wgpu::TextureViewDescriptor::default());
 
         let uni_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("bg_uni_bgl"),
@@ -148,8 +132,6 @@ impl UpstreamBackgroundsEngine {
 
         let latent_mod = shader(device, "bg_latent", LATENT_WGSL);
         let latent_pipe = fs_pipe(device, &uni_pl, &latent_mod, "vs", "fragment", format, wgpu::BlendState::REPLACE);
-        let latent_canvas_pipe =
-            fs_pipe(device, &uni_pl, &latent_mod, "vs", "fragment", canvas_format, wgpu::BlendState::REPLACE);
         let latent_buf = uni_buf(device, "bg_latent_uni", std::mem::size_of::<LatentUniforms>() as u64);
         let latent_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("bg_latent_bg"),
@@ -196,29 +178,25 @@ impl UpstreamBackgroundsEngine {
         let monet_mod = shader(device, "bg_monet", MONET_WGSL);
         let monet_pipe = fs_pipe(device, &monet_pl, &monet_mod, "vs", "fs", format, wgpu::BlendState::REPLACE);
         let monet_buf = uni_buf(device, "bg_monet_uni", std::mem::size_of::<MonetUniforms>() as u64);
-        let canvas_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("bg_monet_bg"),
-            layout: &monet_bgl,
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: monet_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&canvas_view) },
-                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&linear_sampler) },
-            ],
+        let monet_gradient_pipe =
+            fs_pipe(device, &uni_pl, &monet_mod, "vs", "fs_gradient", format, wgpu::BlendState::REPLACE);
+        let monet_gradient_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("bg_monet_gradient"),
+            layout: &uni_bgl,
+            entries: &[wgpu::BindGroupEntry { binding: 0, resource: monet_buf.as_entire_binding() }],
         });
 
         Self {
             latent_pipe,
-            latent_canvas_pipe,
             latent_buf,
             latent_bind,
-            _canvas_tex: canvas_tex,
-            canvas_view,
             cover: None,
             monet_bgl,
             monet_sampler: linear_sampler,
             monet_pipe,
             monet_buf,
-            canvas_bind,
+            monet_gradient_pipe,
+            monet_gradient_bind,
             elapsed: 0.0,
             motion: Default::default(),
             drift: Default::default(),
@@ -306,6 +284,7 @@ impl UpstreamBackgroundsEngine {
             return;
         }
         self.elapsed += f64::from(dt);
+        // Keep Latent in sync while Monet is visible, including without a cover.
         // A zero step is an explicitly frozen compositor frame. Avoid advancing
         // the motion integrator even on the first frame of a paused track.
         let driven = if paused && dt == 0.0 { self.motion.snapshot() }
@@ -316,48 +295,49 @@ impl UpstreamBackgroundsEngine {
         };
         let bg = if daylight { rgba(light.background) } else { [0.035, 0.035, 0.045, 1.0] };
         let primary = if daylight { rgba(light.primary) } else { [0.95, 0.95, 0.96, 1.0] };
-        // Daylight follows upstream Latent's cover-theme color resolution.
         let cover = self.cover.as_ref();
         let palette = cover.map_or(&DEFAULT_PALETTE, |art| &art.palette);
-        let day_primary = if cover.is_some() { palette[0] } else { rgba(light.secondary) };
-        let day_secondary = if cover.is_some() { palette[1] } else { primary };
-        let day_mesh = [day_primary, day_secondary,
-            if cover.is_some() { palette[2] } else { day_primary },
-            if cover.is_some() { palette[3] } else { day_secondary },
-            bg, rgba(light.accent)];
         let w = width as f32;
         let h = height as f32;
-
-        let make_latent = |rw: f32, rh: f32, for_canvas: bool| LatentUniforms {
-            resolution: [rw, rh],
-            pixel_ratio: 1.5,
-            mesh_time: driven.mesh_time,
-            dither_time: driven.dither_time,
-            distortion: 0.8 + driven.power * 0.62,
-            swirl: 0.1 + driven.mid * 0.38,
-            dither_size: (2.5 - driven.bass * 2.5 * 0.34).max(0.5),
-            dither_opacity: if for_canvas { 0.0 } else { (0.55 + driven.bass * 0.25).min(1.0) },
-            show_mesh: 1.0,
-            show_dither: if for_canvas { 0.0 } else { 1.0 },
-            overlay: if for_canvas { 0.0 } else { 0.35 },
-            mesh_scale: 1.025 + driven.power * 0.018,
-            dither_scale: 1.015 + driven.bass * 0.025,
-            saturate: 1.04 + driven.mid * 0.34,
-            brightness: 0.94 + driven.power * 0.16,
-            _pad0: 0.0,
-            _pad1: 0.0,
-            _pad2: 0.0,
-            _pad3: 0.0,
-            dither_back: bg,
-            dither_front: if daylight { day_primary } else { [0.85, 0.78, 0.96, 1.0] },
-            overlay_color: bg,
-            mesh: if daylight { day_mesh } else { *palette },
-        };
 
         match mode {
             BgMode::Off => {}
             BgMode::Latent => {
-                let u = make_latent(w, h, false);
+                let mesh = if daylight {
+                    let secondary = rgba(light.secondary);
+                    let [a, b, c, d] = match cover {
+                        Some(_) => [palette[0], palette[1], palette[2], palette[3]],
+                        None => [secondary, primary, secondary, primary],
+                    };
+                    [a, b, c, d, bg, rgba(light.accent)]
+                } else {
+                    *palette
+                };
+                let u = LatentUniforms {
+                    resolution: [w, h],
+                    pixel_ratio: 1.5,
+                    mesh_time: driven.mesh_time,
+                    dither_time: driven.dither_time,
+                    distortion: 0.8 + driven.power * 0.62,
+                    swirl: 0.1 + driven.mid * 0.38,
+                    dither_size: (2.5 - driven.bass * 2.5 * 0.34).max(0.5),
+                    dither_opacity: (0.55 + driven.bass * 0.25).min(1.0),
+                    show_mesh: 1.0,
+                    show_dither: 1.0,
+                    overlay: 0.35,
+                    mesh_scale: 1.025 + driven.power * 0.018,
+                    dither_scale: 1.015 + driven.bass * 0.025,
+                    saturate: 1.04 + driven.mid * 0.34,
+                    brightness: 0.94 + driven.power * 0.16,
+                    _pad0: 0.0,
+                    _pad1: 0.0,
+                    _pad2: 0.0,
+                    _pad3: 0.0,
+                    dither_back: bg,
+                    dither_front: if daylight { mesh[0] } else { [0.85, 0.78, 0.96, 1.0] },
+                    overlay_color: bg,
+                    mesh,
+                };
                 queue.write_buffer(&self.latent_buf, 0, bytemuck::bytes_of(&u));
                 let mut rpass = clear_pass(encoder, target, "bg_latent_pass", wgpu::Color::BLACK);
                 rpass.set_pipeline(&self.latent_pipe);
@@ -365,16 +345,10 @@ impl UpstreamBackgroundsEngine {
                 rpass.draw(0..3, 0..1);
             }
             BgMode::Monet => {
-                if cover.is_none() {
-                    let cu = make_latent(640.0, 360.0, true);
-                    queue.write_buffer(&self.latent_buf, 0, bytemuck::bytes_of(&cu));
-                    let mut cpass = clear_pass(encoder, &self.canvas_view, "bg_monet_src", wgpu::Color::BLACK);
-                    cpass.set_pipeline(&self.latent_canvas_pipe);
-                    cpass.set_bind_group(0, &self.latent_bind, &[]);
-                    cpass.draw(0..3, 0..1);
-                }
-                let [dx, dy, sc] = self.drift.at(self.elapsed, 0.5);
-                let (cw, ch) = cover.map_or((640, 360), |art| art.size);
+                let (pipe, bind, (cw, ch), [dx, dy, sc]) = match cover {
+                    Some(art) => (&self.monet_pipe, &art.bind, art.size, self.drift.at(self.elapsed, 0.5)),
+                    None => (&self.monet_gradient_pipe, &self.monet_gradient_bind, (width, height), [0., 0., 1.]),
+                };
                 let mu = MonetUniforms {
                     size: [w, h, cw as f32, ch as f32],
                     drift: [dx, dy, sc, 0.74],
@@ -384,8 +358,8 @@ impl UpstreamBackgroundsEngine {
                 };
                 queue.write_buffer(&self.monet_buf, 0, bytemuck::bytes_of(&mu));
                 let mut rpass = clear_pass(encoder, target, "bg_monet_pass", wgpu::Color::BLACK);
-                rpass.set_pipeline(&self.monet_pipe);
-                rpass.set_bind_group(0, cover.map_or(&self.canvas_bind, |art| &art.bind), &[]);
+                rpass.set_pipeline(pipe);
+                rpass.set_bind_group(0, bind, &[]);
                 rpass.draw(0..3, 0..1);
             }
         }

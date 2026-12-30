@@ -38,6 +38,15 @@ fn stop4(x: f32, positions: vec4<f32>, values: vec4<f32>) -> f32 {
     if (x < positions.z) { return mix(values.y, values.z, (x - positions.y) / (positions.z - positions.y)); }
     return mix(values.z, values.w, clamp((x - positions.z) / (positions.w - positions.z), 0., 1.));
 }
+fn readability(rgb: vec3<f32>, x: f32) -> vec4<f32> {
+    let read = stop4(x, vec4<f32>(0., .34, .7, 1.), vec4<f32>(.18, .32, .66, .82));
+    return vec4<f32>(mix(rgb, u.background.rgb, read), 1.);
+}
+// No poster or sampler binding is needed for the full-screen gradient.
+@fragment
+fn fs_gradient(in: Vertex) -> @location(0) vec4<f32> {
+    return readability(fallback(in.uv), in.uv.x);
+}
 @fragment
 fn fs(in: Vertex) -> @location(0) vec4<f32> {
     if (u.placement.x < 0.) {
@@ -72,6 +81,5 @@ fn fs(in: Vertex) -> @location(0) vec4<f32> {
         let radius = length(u.size.xy) * .36;
         rgb = mix(rgb, u.accent.rgb, .18 * clamp(1. - length(delta) / radius, 0., 1.));
     }
-    let read = stop4(in.uv.x, vec4<f32>(0., .34, .7, 1.), vec4<f32>(.18, .32, .66, .82));
-    return vec4<f32>(mix(rgb, u.background.rgb, read), 1.);
+    return readability(rgb, in.uv.x);
 }
