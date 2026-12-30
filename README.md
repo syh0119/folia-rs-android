@@ -128,7 +128,7 @@ cargo test --locked --target x86_64-pc-windows-msvc --lib tune -- --include-igno
 
 </details>
 
-接入应用后，还需在 Android 真机上验证切歌、旋转、暂停恢复、Surface 重建和持续播放时的性能。
+接入应用后，还需在 Android 真机上验证切歌、旋转、暂停恢复、Surface 重建和持续播放时的性能。米偌、雾笺的配置示例、封面清空步骤和莫奈性能对照见[共享背景接手说明](docs/backgrounds-handoff.md)。
 
 ## 上游与许可
 
