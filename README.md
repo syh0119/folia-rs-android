@@ -1,6 +1,6 @@
 # Folia RS Android
 
-Folia RS Android 是一个用 Rust 编写的 Android 歌词渲染库。它通过 wgpu 的 Vulkan 后端在 `Surface` 上绘制动态歌词，提供 20 种 Folia 样式，支持逐词同步和译文显示。应用负责音频播放与进度同步，还可以传入 PCM 采样和专辑封面，让动画响应音乐、背景跟随封面配色。
+Folia RS Android 将 [Folia](https://github.com/chthollyphile/folia-major) 的 20 种歌词可视化样式移植到 Android。渲染库使用 Rust 编写，通过 wgpu 的 Vulkan 后端在 `Surface` 上绘制动态歌词，支持逐词同步和译文显示。应用负责音频播放与进度同步，还可以传入 PCM 采样和专辑封面，让动画响应音乐、背景跟随封面配色。
 
 这个库最初为我的闭源播放器 SodaPulse 开发，可独立构建并接入其他 Android 应用。
 
@@ -131,8 +131,10 @@ cargo test --locked --target x86_64-pc-windows-msvc --lib tune -- --include-igno
 
 ## 上游与许可
 
-基于 [Folia-rust](https://github.com/Techuouo520/Folia-rust/tree/8ad439f92a635ad1873e3f676951f774e2a85279)。锁定的依赖见 [Cargo.toml](rust/Cargo.toml) 和 [Cargo.lock](rust/Cargo.lock)。随包保留 [Folia-rust AGPL-3.0](licenses/Folia-rust-AGPL-3.0.txt) 与[雾笺笔画数据的许可说明](licenses/nebbia-strokes/NOTICE.txt)。
+本项目基于 [Folia（chthollyphile/folia-major）](https://github.com/chthollyphile/folia-major) 的歌词可视化模块。Folia 采用 [AGPL-3.0](https://github.com/chthollyphile/folia-major/blob/dee99ca420944f16d0f54c6a318ccfe04f7654ce/LICENSE) 许可，构建产物中附有[许可原文](licenses/Folia-rust-AGPL-3.0.txt)。
 
-- Still、Partita、Tilt、Cadenza、Claddagh、Monet 对照 [Folia-rust 固定修订](https://github.com/Techuouo520/Folia-rust/tree/8ad439f92a635ad1873e3f676951f774e2a85279/crates/folia-visualizer/src/styles)。
-- Tempera、Hanabi、Machi、Metaphor、Cappella 对照 [Folia 桌面原版固定修订](https://github.com/chthollyphile/folia-major/tree/20381e2ad5faa65f5effd6419c918ab10c8d1761/src/components/visualizer)。
-- Fume、Pendolo、Miro、Diorama、Tune 对照 [Folia 0.8.6 固定修订](https://github.com/chthollyphile/folia-major/tree/dee99ca420944f16d0f54c6a318ccfe04f7654ce/src/components/visualizer)。
+- Tempera、Hanabi、Machi、Metaphor、Cappella 参照 [Folia 原版](https://github.com/chthollyphile/folia-major/tree/20381e2ad5faa65f5effd6419c918ab10c8d1761/src/components/visualizer) 移植。
+- Fume、Pendolo、Miro、Diorama、Tune 参照 [Folia 0.8.6](https://github.com/chthollyphile/folia-major/tree/dee99ca420944f16d0f54c6a318ccfe04f7654ce/src/components/visualizer) 移植。
+- Still、Partita、Tilt、Cadenza、Claddagh、Monet 参考了 [Folia 的 Rust 移植版](https://github.com/Techuouo520/Folia-rust/tree/8ad439f92a635ad1873e3f676951f774e2a85279/crates/folia-visualizer/src/styles)。
+
+本项目还使用了 [Folia-rust](https://github.com/Techuouo520/Folia-rust/tree/8ad439f92a635ad1873e3f676951f774e2a85279) 的 `folia-core` 和 `folia-lyrics`，具体版本见 [Cargo.toml](rust/Cargo.toml) 和 [Cargo.lock](rust/Cargo.lock)。雾笺的笔画数据另有[许可说明](licenses/nebbia-strokes/NOTICE.txt)。
