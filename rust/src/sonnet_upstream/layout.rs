@@ -2,6 +2,8 @@
 
 use std::f32::consts::PI;
 
+use crate::fonts::GlyphAtlas;
+use super::cluster::ClusterShape;
 use super::motion::{ShotKind, hash_str, support_normal_offset};
 use super::program::{ParagraphKind, Segment};
 
@@ -14,6 +16,14 @@ pub enum Role {
 }
 
 impl Role {
+    pub(super) fn weight(self) -> u16 {
+        match self {
+            Role::Hero | Role::SemiHero => 900,
+            Role::Support => 700,
+            Role::Decoration => 300,
+        }
+    }
+
     pub fn is_hero_like(self) -> bool {
         matches!(self, Role::Hero | Role::SemiHero)
     }
@@ -24,6 +34,8 @@ pub struct Placement {
     pub segment_index: usize,
     pub text: String,
     pub role: Role,
+    pub frame_hash: u32,
+    pub word_like: bool,
     pub font_scale: f32,
     pub measured_width: f32,
     pub measured_height: f32,
@@ -37,8 +49,8 @@ pub struct Placement {
     pub timing_phase: f32,
 }
 
-#[derive(Clone, Debug)]
 pub struct PlacedGlyph {
+    pub(super) shape: ClusterShape,
     pub ch: String,
     pub base_x: f32,
     pub base_y: f32,
@@ -74,15 +86,15 @@ fn non_space_grapheme_count(seg: &Segment) -> usize {
     seg.graphemes.iter().filter(|g| !g.ch.trim().is_empty()).count()
 }
 
-fn segment_score(seg: &Segment) -> f32 {
-    let c = non_space_grapheme_count(seg).min(8) as f32;
+fn segment_score(seg: &Segment) -> f64 {
+    let c = non_space_grapheme_count(seg).min(8) as f64;
     let d = (seg.end_time - seg.start_time).clamp(0.0, 2.5);
     c * 14.0 + d * 18.0
 }
 
 fn pick_hero_index(segs: &[&Segment]) -> usize {
     let mut best_idx = segs.iter().position(|s| s.is_word_like).unwrap_or(0);
-    let mut best_score = f32::NEG_INFINITY;
+    let mut best_score = f64::NEG_INFINITY;
     for (i, seg) in segs.iter().enumerate() {
         if !seg.is_word_like || non_space_grapheme_count(seg) == 0 {
             continue;
@@ -133,6 +145,7 @@ fn pick_semi_heroes(segs: &[&Segment], hero_idx: usize) -> Vec<usize> {
         .collect();
     let best_of = |list: &[(usize, &Segment)]| -> Option<usize> {
         list.iter()
+            .rev()
             .max_by(|a, b| segment_score(a.1).total_cmp(&segment_score(b.1)))
             .map(|(i, _)| *i)
     };
@@ -149,27 +162,6 @@ fn pick_semi_heroes(segs: &[&Segment], hero_idx: usize) -> Vec<usize> {
     }
     out.sort_unstable();
     out
-}
-
-pub fn approx_char_width(ch: &str, font_px: f32) -> f32 {
-    let c = ch.chars().next().unwrap_or(' ');
-    if is_cjk(c) {
-        font_px * 0.98
-    } else if c.is_whitespace() {
-        font_px * 0.34
-    } else if matches!(c, 'i' | 'l' | 'I' | '!' | '.' | ',' | ':' | ';' | '\'' | '|') {
-        font_px * 0.32
-    } else if matches!(c, 'm' | 'w' | 'M' | 'W') {
-        font_px * 0.84
-    } else {
-        font_px * 0.58
-    }
-}
-
-pub fn approx_text_width(s: &str, font_px: f32) -> f32 {
-    use unicode_segmentation::UnicodeSegmentation;
-    let w: f32 = s.graphemes(true).map(|g| approx_char_width(g, font_px)).sum();
-    w.max(font_px * 0.4)
 }
 
 #[derive(Clone)]
@@ -193,16 +185,6 @@ struct BoxItem {
     y: f32,
     enter_x: f32,
     enter_y: f32,
-}
-
-#[cfg(test)]
-mod cluster_measurement {
-    use super::*;
-    #[test]
-    fn combining_marks_and_joiners_do_not_add_layout_cells() {
-        assert_eq!(approx_text_width("é", 80.), approx_char_width("e", 80.));
-        assert_eq!(approx_text_width("👨‍👩‍👧‍👦", 80.), approx_char_width("👨‍👩‍👧‍👦", 80.));
-    }
 }
 
 fn fit_scale_loop(boxes: &mut [BoxItem], width: f32, height: f32, mut run: impl FnMut(&mut [BoxItem], f32)) {
@@ -609,7 +591,7 @@ fn layout_fragment_collage(boxes: &mut [BoxItem], hero_idx: usize, width: f32, h
             let mut found = false;
             let mut rect = [0.0f32; 4];
             for ring in 0..14 {
-                for _ in 0..220 {
+                for _ in 0..400 {
                     let cx = g.cos() * r;
                     let cy = g.sin() * r * squash;
                     rect = [cx - bw * 0.5, cx + bw * 0.5, cy - bh * 0.5, cy + bh * 0.5];
@@ -622,7 +604,7 @@ fn layout_fragment_collage(boxes: &mut [BoxItem], hero_idx: usize, width: f32, h
                         found = true;
                         break;
                     }
-                    g += 0.09;
+                    g += 0.07;
                 }
                 if found {
                     break;
@@ -701,56 +683,72 @@ fn layout_poster_blocks(boxes: &mut [BoxItem], width: f32, height: f32, base_fon
     let max_u = if horiz { frame_w } else { frame_h };
     let max_v = if horiz { frame_h } else { frame_w };
 
-    let orig: Vec<(f32, f32, f32)> = boxes.iter().map(|b| (b.font_scale, b.w, b.h)).collect();
-    let mut best_rects: Vec<(f32, f32, f32, f32, f32, bool)> = Vec::new();
-    let mut best_v_total = f32::INFINITY;
-
+    let emphasis = |b: &BoxItem| b.is_hero || b.is_semi_hero;
+    let mut best_rects = Vec::with_capacity(boxes.len());
+    let mut best_v_total = 0.0;
     for scale in [1.0f32, 0.92, 0.84, 0.76, 0.68, 0.60, 0.52] {
-        let mut rects = vec![(0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32, false); boxes.len()];
-        let mut cur_u = 0.0f32;
-        let mut cur_v = 0.0f32;
-        let mut row_v = 0.0f32;
+        best_rects.clear();
+        let measure = |b: &BoxItem| {
+            let vertical = !horiz && b.v_w.is_some();
+            let (w, h, size) = if vertical {
+                (b.v_w.unwrap(), b.v_h.unwrap(), b.v_scale.unwrap())
+            } else { (b.w, b.h, b.font_scale) };
+            let (u, v) = if horiz { (w, h) } else { (h, w) };
+            (u * scale, v * scale, size * scale, vertical)
+        };
+        let mut v = 0.0f32;
         let mut flip = ((seed >> 1) & 1) == 1;
-        for (i, b) in boxes.iter().enumerate() {
-            let use_v = !horiz && b.v_w.is_some() && b.v_h.is_some() && b.v_scale.is_some();
-            let bw = if use_v { b.v_w.unwrap() } else { orig[i].1 } * scale;
-            let bh = if use_v { b.v_h.unwrap() } else { orig[i].2 } * scale;
-            let bs = if use_v { b.v_scale.unwrap() } else { orig[i].0 } * scale;
-            let (u_sz, v_sz) = if horiz { (bw, bh) } else { (bh, bw) };
-
-            if b.is_hero || b.is_semi_hero {
-                if cur_u > 0.0 {
-                    cur_v += row_v + v_gap;
-                    cur_u = 0.0;
-                    row_v = 0.0;
+        let mut i = 0;
+        // Each emphasis zone can share one band with the following support
+        // group. Only that group wraps beside it. The next zone clears both.
+        while i < boxes.len() {
+            let mut reserved = 0.;
+            let mut bottom = v;
+            if emphasis(&boxes[i]) {
+                let (u_size, v_size, size, vertical) = measure(&boxes[i]);
+                let beside = boxes.get(i + 1).is_some_and(|b| !emphasis(b));
+                let limit = if beside { 0.62 } else { 0.9 };
+                let shrink = (max_u * limit / u_size).min(max_v * 0.66 / v_size).min(1.);
+                let (uw, vh) = (u_size * shrink, v_size * shrink);
+                let u = if boxes.len() == 1 { (max_u - uw) * 0.5 }
+                    else if !beside && flip { max_u - uw } else { 0. };
+                best_rects.push((u, v, uw, vh, size * shrink, vertical));
+                i += 1;
+                bottom = v + vh + v_gap;
+                if !beside {
+                    v = bottom;
+                    flip = !flip;
+                    continue;
                 }
-                let shrink = (max_u * 0.88 / u_sz.max(1.0)).min(max_v * 0.62 / v_sz.max(1.0)).min(1.0);
-                let uw = u_sz * shrink;
-                let vh = v_sz * shrink;
-                let ux = if flip { (max_u - uw).max(0.0) } else { 0.0 };
-                rects[i] = (ux, cur_v, uw, vh, bs * shrink, use_v);
-                cur_v += vh + v_gap;
-                flip = !flip;
-            } else {
-                let shrink = if u_sz > max_u { (max_u / u_sz).max(0.5) } else { 1.0 };
-                let uw = u_sz * shrink;
-                let vh = v_sz * shrink;
-                if cur_u > 0.0 && cur_u + gap + uw > max_u {
-                    cur_v += row_v + v_gap;
-                    cur_u = 0.0;
-                    row_v = 0.0;
-                }
-                rects[i] = (cur_u, cur_v, uw, vh, bs * shrink, use_v);
-                cur_u += uw + gap;
-                row_v = row_v.max(vh);
+                reserved = uw + gap;
             }
+            let capacity = (max_u - reserved).max(gap * 2.);
+            while i < boxes.len() && !emphasis(&boxes[i]) {
+                let start = i;
+                let mut used = 0.;
+                let mut line_height = 0.0f32;
+                while i < boxes.len() && !emphasis(&boxes[i]) {
+                    let (uw, vh, size, vertical) = measure(&boxes[i]);
+                    if i > start && used + gap + uw > capacity { break; }
+                    let shrink = (capacity / uw).clamp(0.5, 1.);
+                    if i > start { used += gap; }
+                    best_rects.push((reserved + used, v, uw * shrink, vh * shrink, size * shrink, vertical));
+                    line_height = line_height.max(vh * shrink);
+                    used += uw * shrink;
+                    i += 1;
+                }
+                if i > start + 1 {
+                    let spread = ((capacity - used) / (i - start - 1) as f32).clamp(0., gap * 2.5);
+                    for (n, rect) in best_rects[start..i].iter_mut().enumerate() {
+                        rect.0 += n as f32 * spread;
+                    }
+                }
+                v += line_height + v_gap;
+            }
+            v = v.max(bottom);
         }
-        let v_total = rects.iter().map(|r| r.1 + r.3).fold(0.0f32, f32::max);
-        best_rects = rects;
-        best_v_total = v_total;
-        if v_total <= max_v + 0.5 {
-            break;
-        }
+        best_v_total = best_rects.iter().map(|r| r.1 + r.3).fold(0., f32::max);
+        if best_v_total <= max_v + 0.5 { break; }
     }
 
     let final_fit = if best_v_total > max_v && best_v_total > 1.0 { max_v / best_v_total } else { 1.0 };
@@ -785,6 +783,7 @@ fn layout_poster_blocks(boxes: &mut [BoxItem], width: f32, height: f32, base_fon
 
 /// Official `se(...)` 7-shot layout solver
 pub fn compute_shot_layout(
+    atlas: &mut GlyphAtlas,
     lines: &[Vec<&Segment>],
     shot_kind: ShotKind,
     _paragraph_kind: ParagraphKind,
@@ -809,7 +808,7 @@ pub fn compute_shot_layout(
     }
     let main_hero = pick_hero_index(&flat);
 
-    let mids: Vec<f32> = flat.iter().map(|s| (s.start_time + s.end_time) * 0.5).collect();
+    let mids: Vec<f32> = flat.iter().map(|s| ((s.start_time + s.end_time) * 0.5) as f32).collect();
     let min_m = mids.iter().copied().fold(f32::INFINITY, f32::min);
     let max_m = mids.iter().copied().fold(f32::NEG_INFINITY, f32::max);
     let span_m = max_m - min_m;
@@ -827,7 +826,7 @@ pub fn compute_shot_layout(
     let collage_var = char_sum % 3;
     let mut second_hero = None;
     if edit_var == 3 && flat.len() > 2 {
-        let mut best_sc = f32::NEG_INFINITY;
+        let mut best_sc = f64::NEG_INFINITY;
         for (i, seg) in flat.iter().enumerate() {
             if i == main_hero || !seg.is_word_like || non_space_grapheme_count(seg) == 0 {
                 continue;
@@ -877,13 +876,26 @@ pub fn compute_shot_layout(
                 rot += PI * 0.5;
             }
             let mut fpx = base_font * fscale;
-            let text_w = approx_text_width(&seg.text, fpx);
+            let role = if is_hero { Role::Hero } else if is_semi { Role::SemiHero } else { Role::Support };
+            let measure = |atlas: &mut GlyphAtlas, text: &str| {
+                ClusterShape::new(atlas, text, fpx, role.weight()).advance_em() * fpx
+            };
+            let text_w = if rotate_latin {
+                seg.graphemes.iter().filter(|g| !g.ch.trim().is_empty())
+                    .map(|g| measure(atlas, &g.ch).max(fpx * 0.2)).sum()
+            } else {
+                measure(atlas, &seg.text)
+            };
             let mut bw = if rotate_latin { fpx * 1.2 } else { text_w };
             let mut bh = if rotate_latin { text_w } else { fpx * 1.2 };
+            let column = vert || (shot_kind == ShotKind::PosterBlocks && has_cjk(&seg.text));
+            let column_em = if column {
+                seg.graphemes.iter().map(|g| measure(atlas, &g.ch) / fpx).reduce(f32::max).unwrap_or(1.).max(0.2)
+            } else { 1. };
             if vert {
                 let gcount = seg.graphemes.len().max(1);
-                bw = fpx;
-                bh = (gcount as f32) * fpx * 0.92;
+                bw = column_em * fpx;
+                bh = (gcount as f32) * fpx * 0.9;
             }
             let max_w = width * 0.82;
             let max_h = height * 0.82;
@@ -896,8 +908,8 @@ pub fn compute_shot_layout(
             }
             let (v_w, v_h, v_scale) = if shot_kind == ShotKind::PosterBlocks && has_cjk(&seg.text) {
                 let gcount = seg.graphemes.len().max(1);
-                let rw = fpx;
-                let rh = (gcount as f32) * fpx * 0.92;
+                let rw = column_em * fpx;
+                let rh = (gcount as f32) * fpx * 0.9;
                 let a = (max_w / rw.max(1.0)).min(max_h / rh.max(1.0)).min(1.0);
                 (Some(rw * a), Some(rh * a), Some(fscale * a))
             } else {
@@ -987,6 +999,9 @@ pub fn compute_shot_layout(
         .into_iter()
         .map(|b| Placement {
             segment_index: b.index,
+            frame_hash: hash_str(&format!("{}:{}:{}:frame-decor", b.text,
+                flat[b.index].start_offset, flat[b.index].end_offset)),
+            word_like: flat[b.index].is_word_like,
             text: b.text,
             role: b.role_override.unwrap_or(if b.is_hero {
                 Role::Hero
@@ -1012,6 +1027,7 @@ pub fn compute_shot_layout(
 
 /// Official `le(...)` per-glyph position & settle timing
 pub fn expand_placement_glyphs(
+    atlas: &mut GlyphAtlas,
     seg: &Segment,
     placement: &Placement,
     base_font: f32,
@@ -1058,26 +1074,27 @@ pub fn expand_placement_glyphs(
         font_px * 0.010
     };
 
-    let widths: Vec<f32> = seg
-        .graphemes
-        .iter()
-        .map(|g| if placement.vertical { font_px * 0.9 } else { approx_char_width(&g.ch, font_px).max(font_px * 0.2) })
-        .collect();
-    let total: f32 = widths.iter().sum();
+    let shapes: Vec<_> = seg.graphemes.iter().map(|g| {
+        let shape = ClusterShape::new(atlas, &g.ch, font_px, placement.role.weight());
+        let advance = if placement.vertical { 0.9 } else { shape.advance_em().max(0.2) };
+        (shape, advance * font_px)
+    }).collect();
+    let total: f32 = shapes.iter().map(|(_, w)| w).sum();
     let mut cursor = -total * 0.5;
     let (cs, sn) = (placement.rotation.cos(), placement.rotation.sin());
 
     seg.graphemes
         .iter()
+        .zip(shapes)
         .enumerate()
-        .map(|(idx, g)| {
-            let w = widths[idx];
+        .map(|(idx, (g, (shape, w)))| {
             let lx = if placement.vertical { 0.0 } else { cursor + w * 0.5 };
             let ly = if placement.vertical { cursor + w * 0.5 } else { 0.0 };
             cursor += w;
             let sign = if idx % 2 == 0 { -1.0 } else { 1.0 };
             let start_t = g.start_time;
             PlacedGlyph {
+                shape,
                 ch: g.ch.clone(),
                 base_x: px + lx * cs - ly * sn,
                 base_y: py + lx * sn + ly * cs,
@@ -1097,4 +1114,42 @@ pub fn expand_placement_glyphs(
             }
         })
         .collect()
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+    use crate::lyrics::build_song_from_lrc;
+    use super::super::program::compile_song;
+
+    #[test]
+    fn combining_marks_and_joiners_do_not_add_layout_cells() {
+        let song = build_song_from_lrc(r#"{"lines":[{"t":100,"d":1200,"x":"q́👨‍👩‍👧‍👦"}]}"#, 1700).unwrap();
+        let program = compile_song(&song);
+        let line = &program.paragraphs[0].lines[0];
+        let mut atlas = GlyphAtlas::new();
+        let lines = vec![line.segments.iter().collect()];
+        let placements = compute_shot_layout(&mut atlas, &lines, ShotKind::PosterBlocks,
+            program.paragraphs[0].kind, 960., 540., 80.);
+        let glyphs: Vec<_> = placements.iter().flat_map(|p| {
+            expand_placement_glyphs(&mut atlas, &line.segments[p.segment_index], p, 80., 0.1, 1.3)
+        }).collect();
+        assert_eq!(glyphs.iter().map(|g| g.ch.as_str()).collect::<Vec<_>>(), ["q\u{301}", "👨‍👩‍👧‍👦"]);
+    }
+
+    #[test]
+    fn hero_selection_and_justified_poster_match_double_precision_layout() {
+        let song = build_song_from_lrc(include_str!("../../tests/lyrics.json"), 25000).unwrap();
+        let program = compile_song(&song);
+        let lines: Vec<_> = program.paragraphs.iter().flat_map(|p| &p.lines)
+            .map(|l| l.segments.iter().filter(|s| !s.text.trim().is_empty()).collect::<Vec<_>>()).collect();
+        assert_eq!(lines[0][pick_hero_index(&lines[0])].text, "电车");
+        assert_eq!(lines[3][pick_hero_index(&lines[3])].text, "morning");
+        let out = compute_shot_layout(&mut GlyphAtlas::new(), &lines[..1],
+            ShotKind::PosterBlocks, program.paragraphs[0].kind, 960., 540., 112.);
+        assert_eq!(out.len(), 3);
+        for (p, (x, y)) in out.iter().zip([(-325.92, -155.38), (-72.8, -155.38), (181.8, 68.908)]) {
+            assert!((p.x - x).abs() < 0.05 && (p.y - y).abs() < 0.05, "{p:?}");
+        }
+    }
 }

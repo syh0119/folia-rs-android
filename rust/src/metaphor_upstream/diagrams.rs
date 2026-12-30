@@ -12,7 +12,8 @@ use crate::metaphor_upstream::program::Bounds2D;
 pub const MAX_AMBIENT_BLOBS: usize = 80; // de
 pub const MAX_DIAGRAM_SHAPES: usize = 240; // Tt
 pub const MAX_PAGE_SHAPES: usize = 48; // Et
-pub const MAX_GPU_SHAPES: usize = 512;
+pub const MAX_GPU_SHAPES: usize = 1024;
+const DYNAMIC_RESERVE: usize = 384;
 
 pub const STROKE_HALF: f32 = 0.016; // Dt
 const DOT_RADIUS_SCALE: f32 = 0.55; // Ot
@@ -147,6 +148,22 @@ fn perimeter_pos(m: BoundsMetrics, rng: &mut SeedRng, pad: f32, extra: f32) -> (
     (ca * s, sa * s)
 }
 
+/// Each group numbers its orbit centers locally. Moving a group must also move
+/// those indices, or droplets start orbiting unrelated page marks over the lyrics.
+pub(super) fn join_shapes(groups: [Vec<AnimatedShape>; 3]) -> Vec<AnimatedShape> {
+    let mut joined = Vec::with_capacity(groups.iter().map(Vec::len).sum());
+    for group in groups {
+        let base = joined.len() as isize;
+        for mut shape in group {
+            if shape.parent >= 0 {
+                shape.parent += base;
+            }
+            joined.push(shape);
+        }
+    }
+    joined
+}
+
 /// Upstream `he(bounds, rng, blobs_tuning, interlude)`.
 pub fn build_ambient_blobs(
     bounds: Bounds2D,
@@ -170,18 +187,23 @@ pub fn build_ambient_blobs(
 
     let mut out = Vec::with_capacity(MAX_AMBIENT_BLOBS);
 
+    // JS evaluates the patch fields before make() draws its four drift values.
+    // Keep that order for each shape so the seeded motion stays reproducible.
     // 1. Soft background tone clouds
     for _ in 0..count(rng, 4.0) {
         let sz = rng.range(0.5, 1.4) * m.reach;
         let (x, y) = radial(rng, m.reach * 0.5, m.reach * 2.4);
+        let tone = rng.range(0.5, 1.0);
+        let amp_x = rng.range(0.3, 1.2);
+        let amp_y = rng.range(0.3, 1.0);
         let mut s = AnimatedShape::jittered(rng, 0.0);
         s.x = x;
         s.y = y;
         s.sx = sz;
         s.sy = sz;
-        s.tone = rng.range(0.5, 1.0);
-        s.amp_x = rng.range(0.3, 1.2);
-        s.amp_y = rng.range(0.3, 1.0);
+        s.tone = tone;
+        s.amp_x = amp_x;
+        s.amp_y = amp_y;
         s.pulse = 0.5;
         out.push(s);
     }
@@ -221,13 +243,15 @@ pub fn build_ambient_blobs(
         let moons = 2 + (rng.next_f32() * 2.0).floor() as usize;
         for _ in 0..moons {
             let msz = sz * rng.range(0.12, 0.3);
+            let orbit = sz * rng.range(0.55, 0.85);
+            let orbit_speed = (if rng.next_f32() < 0.5 { -1.0 } else { 1.0 }) * rng.range(0.08, 0.22);
             let mut ms = AnimatedShape::jittered(rng, 0.0);
             ms.sx = msz;
             ms.sy = msz;
             ms.ink = 1.0;
             ms.parent = parent_idx;
-            ms.orbit = sz * rng.range(0.55, 0.85);
-            ms.orbit_speed = (if rng.next_f32() < 0.5 { -1.0 } else { 1.0 }) * rng.range(0.08, 0.22);
+            ms.orbit = orbit;
+            ms.orbit_speed = orbit_speed;
             ms.pulse = 0.4;
             out.push(ms);
         }
@@ -240,6 +264,8 @@ pub fn build_ambient_blobs(
             let side = (rng.next_f32() * 4.0).floor() as u32;
             let r = rng.range(-1.0, 1.0);
             let a = rng.range(0.35, 0.9);
+            let amp_x = rng.range(0.1, 0.45);
+            let amp_y = rng.range(0.1, 0.45);
             let mut s = AnimatedShape::jittered(rng, 0.0);
             s.x = if side < 2 {
                 r * m.half_w
@@ -254,8 +280,8 @@ pub fn build_ambient_blobs(
             s.sx = sz;
             s.sy = sz;
             s.ink = 1.0;
-            s.amp_x = rng.range(0.1, 0.45);
-            s.amp_y = rng.range(0.1, 0.45);
+            s.amp_x = amp_x;
+            s.amp_y = amp_y;
             s.pulse = 0.8;
             out.push(s);
         }
@@ -263,16 +289,20 @@ pub fn build_ambient_blobs(
 
     // 4. Accent clouds
     for _ in 0..count(rng, 1.6) {
-        let sz = rng.range(0.9, 1.5) * m.half_w.min(m.half_h).max(0.45).min(1.6) * 0.9;
+        let sz = rng.range(0.9, 1.5) * (m.half_w.min(m.half_h) * 0.9).clamp(0.45, 1.6);
+        let x = rng.range(-0.9, 0.9) * m.half_w;
+        let y = rng.range(-0.9, 0.9) * m.half_h;
+        let amp_x = rng.range(0.3, 0.9) * m.half_w.min(1.5);
+        let amp_y = rng.range(0.2, 0.6) * m.half_h.min(1.5);
         let mut s = AnimatedShape::jittered(rng, 0.0);
-        s.x = rng.range(-0.9, 0.9) * m.half_w;
-        s.y = rng.range(-0.9, 0.9) * m.half_h;
+        s.x = x;
+        s.y = y;
         s.sx = sz;
         s.sy = sz;
         s.accent = 1.0;
         s.tone = 0.4;
-        s.amp_x = rng.range(0.3, 0.9) * m.half_w.min(1.5);
-        s.amp_y = rng.range(0.2, 0.6) * m.half_h.min(1.5);
+        s.amp_x = amp_x;
+        s.amp_y = amp_y;
         s.pulse = 1.0;
         out.push(s);
     }
@@ -282,6 +312,8 @@ pub fn build_ambient_blobs(
         let sz = rng.range(0.5, 1.5) * m.reach;
         let is_accent = rng.next_f32() < 0.35;
         let (x, y) = radial(rng, 0.0, m.reach * 2.0);
+        let amp_x = rng.range(0.0, 0.4);
+        let amp_y = rng.range(0.0, 0.4);
         let mut s = AnimatedShape::jittered(rng, 1.0);
         s.x = x;
         s.y = y;
@@ -289,8 +321,8 @@ pub fn build_ambient_blobs(
         s.sy = sz;
         s.ink = if is_accent { 0.0 } else { 1.0 };
         s.accent = if is_accent { 1.0 } else { 0.0 };
-        s.amp_x = rng.range(0.0, 0.4);
-        s.amp_y = rng.range(0.0, 0.4);
+        s.amp_x = amp_x;
+        s.amp_y = amp_y;
         out.push(s);
     }
 
@@ -557,8 +589,8 @@ pub fn draw_diagram(kind: DiagramKind, p: &mut DiagramPen, rng: &mut SeedRng) {
             for r in 0..n {
                 let rad = 0.3 + (r as f32 * 0.7) / (n - 1) as f32;
                 p.circle(0.0, 0.0, rad);
-                let dir = if rng.next_f32() < 0.85 { 1.0 } else { -1.0 };
                 let dr = rng.range(0.03, 0.055);
+                let dir = if rng.next_f32() < 0.85 { 1.0 } else { -1.0 };
                 let ph = rng.next_f32() * TAU_F32;
                 p.orbiter(0.0, 0.0, rad, dr, dir * 0.1 / rad.powf(1.5), ph);
             }
@@ -1609,6 +1641,9 @@ pub fn pack_frame_shapes(
     let mut xs = Vec::with_capacity(shapes.len());
     let mut ys = Vec::with_capacity(shapes.len());
     for l in shapes {
+        if out.len() >= MAX_GPU_SHAPES - DYNAMIC_RESERVE {
+            break;
+        }
         let mut x = l.x + l.amp_x * flow * (t * l.w1 + l.p1).sin();
         let mut y = l.y + l.amp_y * flow * (t * l.w2 + l.p2).cos();
         if l.orbit > 0.0 {
@@ -1737,5 +1772,30 @@ pub fn pack_frame_shapes(
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn merged_groups_preserve_local_orbit_centers_and_free_shapes() {
+        let mut satellite = AnimatedShape::base(0.0);
+        satellite.parent = 0;
+        satellite.orbit = 2.0;
+        satellite.steady = true;
+        let mut center = AnimatedShape::base(0.0);
+        center.x = 9.0;
+        let joined = join_shapes([
+            vec![AnimatedShape::base(2.0)],
+            vec![center, satellite.clone()],
+            vec![AnimatedShape::base(1.0), satellite],
+        ]);
+        assert_eq!(joined.iter().map(|s| s.parent).collect::<Vec<_>>(), [-1, -1, 1, -1, 3]);
+        let mut instances = Vec::new();
+        pack_frame_shapes(&joined, 0., 0., 1., 0., true, false, &[], &[], 0., &mut instances);
+        assert_eq!(instances[2].pos_x, 11.);
+        assert_eq!(instances[4].pos_x, 2.);
     }
 }

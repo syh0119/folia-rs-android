@@ -122,7 +122,7 @@ impl PlaybackClock {
 
     /// Sync against host player position. Returns `true` if a genuine seek/pause hard-snapped.
     pub fn sync(&mut self, position_sec: f32, duration: f32, is_playing: bool) -> bool {
-        let clamped = position_sec.clamp(0.0, duration.max(0.5));
+        let clamped = position_sec.clamp(0.0, duration.max(0.0));
         let err = clamped - self.song_time;
         if !is_playing || err.abs() >= Self::HARD_SEEK_THRESHOLD_SEC {
             self.song_time = clamped;
@@ -159,7 +159,7 @@ impl PlaybackClock {
         self.clock_error -= corr;
         let step = (dt + corr).max(0.0);
         let next = self.song_time + step;
-        self.song_time = next.min(duration.max(0.5));
+        self.song_time = next.min(duration.max(0.0));
         self.song_time
     }
 }

@@ -35,6 +35,7 @@ pub struct HanabiGlyphInstance {
     pub rot_skew_scale: [f32; 4], // [glyph rotation, skew_x, holder cos, holder sin]
     pub clip_min: [f32; 2],       // screen-space clip min (pixel coords)
     pub clip_max: [f32; 2],       // screen-space clip max (pixel coords)
+    pub stroke_radius: f32,       // atlas texels, zero for a filled glyph
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -233,43 +234,26 @@ fn is_function_word(s: &str) -> bool {
     )
 }
 
-fn segment_line_words(line: &crate::lyrics::LyricLine, chars: &[(char, f32, f32)]) -> Vec<WordItem> {
-    let mut out = Vec::new();
-    let mut c_cursor = 0usize;
-    if !line.segments.is_empty() {
-        for w in &line.segments {
-            let wlen = w.text.chars().count();
-            if wlen == 0 {
-                continue;
-            }
-            let space = w.text.trim().is_empty();
-            let has_alnum = w.text.chars().any(|c| c.is_alphanumeric());
-            out.push(WordItem {
-                text: w.text.clone(),
-                start: c_cursor,
-                end: c_cursor + wlen,
-                blank: space || !has_alnum,
-                space,
-                scale: 1.0,
-            });
-            c_cursor += wlen;
+// The shot planner already aligned the displayed graphemes and their timings.
+fn layout_inputs(line: &crate::lyrics::LyricLine) -> (Vec<(&str, f32, f32)>, Vec<WordItem>) {
+    let mut glyphs = Vec::new();
+    let mut words = Vec::with_capacity(line.segments.len());
+    for segment in &line.segments {
+        let start = glyphs.len();
+        glyphs.extend(segment.chars.iter().map(|c| (c.ch.as_str(), c.start, c.end)));
+        if start == glyphs.len() {
+            continue;
         }
+        words.push(WordItem {
+            text: segment.text.clone(),
+            start,
+            end: glyphs.len(),
+            blank: !segment.is_word_like,
+            space: segment.text.trim().is_empty(),
+            scale: 1.0,
+        });
     }
-    if c_cursor != chars.len() {
-        out.clear();
-        for (idx, &(ch, _, _)) in chars.iter().enumerate() {
-            let space = ch.is_whitespace();
-            out.push(WordItem {
-                text: ch.to_string(),
-                start: idx,
-                end: idx + 1,
-                blank: space || !ch.is_alphanumeric(),
-                space,
-                scale: 1.0,
-            });
-        }
-    }
-    out
+    (glyphs, words)
 }
 
 fn compute_word_scales(words: &mut [WordItem], emphasis: f32, seed: &str) {
@@ -1009,44 +993,7 @@ pub fn build_shot_text(
     let mut rng_text = SeedRng::from_seed(&format!("{seed}:text"));
     let mut rng_layout = SeedRng::from_seed(&format!("{seed}:layout"));
 
-    // Per-grapheme timings (`a(d)`): distribute words smoothly over chars
-    let mut char_timings: Vec<(char, f32, f32)> = Vec::new();
-    let total_line_chars = line.full_text.chars().count();
-    for seg in &line.segments {
-        for c in &seg.chars {
-            if let Some(ch) = c.ch.chars().next() {
-                char_timings.push((ch, c.start, c.end));
-            }
-        }
-    }
-    if char_timings.len() != total_line_chars || char_timings.is_empty() {
-        char_timings.clear();
-        if !line.segments.is_empty() {
-            for w in &line.segments {
-                let cs: Vec<char> = w.text.chars().collect();
-                let cnt = cs.len().max(1);
-                let dur = (w.end - w.start).max(0.01);
-                for (i, ch) in cs.into_iter().enumerate() {
-                    let s0 = w.start + dur * (i as f32 / cnt as f32);
-                    let s1 = w.start + dur * ((i + 1) as f32 / cnt as f32);
-                    char_timings.push((ch, s0, s1));
-                }
-            }
-        }
-        if char_timings.len() != total_line_chars {
-            char_timings.clear();
-            let cs: Vec<char> = line.full_text.chars().collect();
-            let cnt = cs.len().max(1);
-            let dur = (line.end - line.start).max(0.05);
-            for (i, ch) in cs.into_iter().enumerate() {
-                let s0 = line.start + dur * (i as f32 / cnt as f32);
-                let s1 = line.start + dur * ((i + 1) as f32 / cnt as f32);
-                char_timings.push((ch, s0, s1));
-            }
-        }
-    }
-
-    let mut words = segment_line_words(line, &char_timings);
+    let (char_timings, mut words) = layout_inputs(line);
     compute_word_scales(&mut words, spec.emphasis, seed);
 
     let mut char_to_word = vec![0usize; char_timings.len()];
@@ -1060,16 +1007,14 @@ pub fn build_shot_text(
     let advances_norm: Vec<f32> = char_timings
         .iter()
         .map(|&(ch, _, _)| {
-            if ch.is_whitespace() {
+            if ch.trim().is_empty() {
                 0.30
             } else {
-                let mut b = [0u8; 4];
-                let s = ch.encode_utf8(&mut b);
-                let g = atlas.get_or_rasterize(s, 100.0, font_style);
+                let g = atlas.get_or_rasterize(ch, 100.0, font_style);
                 let ratio = g.advance / g.bucket_px;
                 if ratio.is_finite() && ratio > 0.05 {
                     ratio
-                } else if is_cjk_char(ch) {
+                } else if ch.starts_with(is_cjk_char) {
                     1.0
                 } else {
                     0.6
@@ -1088,8 +1033,8 @@ pub fn build_shot_text(
     for (idx, &(ch, _, _)) in char_timings.iter().enumerate() {
         let w_scale = words.get(char_to_word[idx]).map(|w| w.scale).unwrap_or(1.0);
         let sz = o_px * w_scale;
-        let rot_v = vertical && (!is_cjk_char(ch) || is_vertical_rot_punct(ch));
-        let adv = if ch.is_whitespace() {
+        let rot_v = vertical && (!ch.starts_with(is_cjk_char) || ch.starts_with(is_vertical_rot_punct));
+        let adv = if ch.trim().is_empty() {
             advances_norm[idx] * sz
         } else if vertical && !rot_v {
             sz * (1.0 + metrics.tracking * 0.6)
@@ -1105,7 +1050,7 @@ pub fn build_shot_text(
     let mut placed: Vec<PlacedGlyph> = (0..char_timings.len())
         .map(|idx| {
             let ch = char_timings[idx].0;
-            let blank = ch.is_whitespace();
+            let blank = ch.trim().is_empty();
             PlacedGlyph {
                 char_str: ch.to_string(),
                 x: 0.0,
@@ -1194,9 +1139,9 @@ pub fn build_shot_text(
                 .glyphs
                 .first()
                 .and_then(|&ci| char_timings.get(ci))
-                .map(|c| c.0)
+                .and_then(|c| c.0.chars().next())
                 .unwrap_or(' ');
-            if is_cjk_char(ch) || matches!(ch, '、' | '。' | '，' | '．' | '！' | '？') {
+            if matches!(ch, '぀'..='ヿ' | '、' | '。' | '，' | '．' | '！' | '？') {
                 o_px * 1.2
             } else {
                 0.0
@@ -1316,10 +1261,8 @@ pub fn build_shot_text(
                 continue;
             }
             let ch_cnt = r_unit.glyphs.len();
-            let first_ch = r_unit.glyphs.first().and_then(|&ci| char_timings.get(ci)).map(|c| c.0).unwrap_or(' ');
-            let is_kana_one = ch_cnt == 1
-                && matches!(first_ch as u32, 0x3040..=0x309F | 0x30A0..=0x30FF)
-                || first_ch == 'ー';
+            let first_ch = r_unit.glyphs.first().and_then(|&ci| char_timings.get(ci)).and_then(|c| c.0.chars().next()).unwrap_or(' ');
+            let is_kana_one = ch_cnt == 1 && matches!(first_ch, '぀'..='ヿ');
             let cur_len = chunks.last().map(|c| c.iter().map(|&idx| runs[idx].glyphs.len()).sum::<usize>()).unwrap_or(0);
             if !chunks.is_empty() && is_kana_one && cur_len < 5 {
                 chunks.last_mut().unwrap().push(ri);
@@ -2484,11 +2427,7 @@ impl BuiltText {
                         continue;
                     }
                     let fin_alpha = alpha * clamp01(block_opacity) * alpha_mul;
-                    let col = if p_idx == 1 && b.style == BlockStyle::Split {
-                        b.secondary_color
-                    } else if is_back {
-                        b.primary_color
-                    } else if b.style == BlockStyle::Double {
+                    let col = if (p_idx == 1 && b.style == BlockStyle::Split) || is_back {
                         b.secondary_color
                     } else {
                         b.primary_color
@@ -2762,6 +2701,7 @@ impl BuiltText {
                     rot_skew_scale: [rot, skew, 1.0, 0.0],
                     clip_min: clip.0,
                     clip_max: clip.1,
+                    stroke_radius: 0.0,
                 });
             };
             let uv = [ag.u0, ag.v0, ag.u1, ag.v1];
@@ -2936,6 +2876,7 @@ pub fn emit_centered_text_glyphs(
             rot_skew_scale: [rotation, 0.0, 1.0, 0.0],
             clip_min: [-1e6, -1e6],
             clip_max: [1e6, 1e6],
+            stroke_radius: 0.0,
         });
     }
 }
@@ -2984,20 +2925,19 @@ pub fn eval_credits_timing(t: f32, lyric_end: Option<f32>, has_meta: bool) -> Cr
 }
 
 pub fn make_credits_title_line(title: &str) -> crate::lyrics::LyricLine {
-    let chars: Vec<char> = title.chars().collect();
-    let n = (0.12f32).min(2.0 / chars.len().max(1) as f32);
-    let words: Vec<_> = chars
-        .iter()
-        .enumerate()
-        .map(|(t, c)| crate::lyrics::WordSegment {
-            text: c.to_string(),
-            start: 1.45 + t as f32 * n,
-            end: 1.45 + (t + 1) as f32 * n,
-            is_word_like: !c.is_whitespace(),
+    let chars = folia_lyrics::graphemes(title);
+    let n = 0.12f32.min(2.0 / chars.len().max(1) as f32);
+    let words = chars.iter().enumerate().map(|(i, range)| {
+        let ch = &title[range.clone()];
+        let start = 1.45 + i as f32 * n;
+        let end = 1.45 + (i + 1) as f32 * n;
+        crate::lyrics::WordSegment {
+            text: ch.to_owned(), start, end,
+            is_word_like: ch.chars().any(char::is_alphanumeric),
             is_keyword: false,
-            chars: Vec::new(),
-        })
-        .collect();
+            chars: vec![crate::lyrics::CharTiming { ch: ch.to_owned(), start, end }],
+        }
+    }).collect();
     crate::lyrics::LyricLine {
         start: 1.45,
         end: 1.45 + n * chars.len() as f32 + 0.4,

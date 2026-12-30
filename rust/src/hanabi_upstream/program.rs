@@ -1218,19 +1218,11 @@ pub fn eval_screen_bloom(bloom: f32, chorus_bloom: f32, chorus_factor: f32) -> f
 // Paragraph & Program Planning (`dt`, `ft`, `Qe`, `$e`, `lt`, `ut`, `pt`)
 // ---------------------------------------------------------------------------
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ParagraphKind {
-    Chorus,
-    Lift,
-    Verse,
-    Breath,
-    Outro,
-    Break,
-}
+pub use folia_lyrics::ParagraphKind;
 
 #[derive(Clone, Debug)]
-pub struct SlicedLine {
-    pub line: LyricLine,
+pub(super) struct SlicedLine {
+    pub start: f32,
     pub source_index: usize,
     pub render_end_time: f32,
 }
@@ -1298,278 +1290,6 @@ pub struct HanabiProgram {
     pub spin_direction: f32,
 }
 
-fn build_sliced_lines(lines: &[LyricLine]) -> Vec<SlicedLine> {
-    lines
-        .iter()
-        .enumerate()
-        .map(|(i, line)| {
-            let next_start = lines.get(i + 1).map(|n| n.start).unwrap_or(f32::INFINITY);
-            let render_end_time = line.start.max(line.end.min(next_start));
-            SlicedLine {
-                line: line.clone(),
-                source_index: i,
-                render_end_time,
-            }
-        })
-        .collect()
-}
-
-fn gap_threshold(lines: &[SlicedLine]) -> f32 {
-    let mut gaps: Vec<f32> = lines
-        .windows(2)
-        .filter_map(|w| {
-            let g = w[1].line.start - w[0].render_end_time.min(w[1].line.start);
-            (g > 0.0).then_some(g)
-        })
-        .collect();
-    if gaps.is_empty() {
-        return 1.25;
-    }
-    gaps.sort_by(|a, b| a.total_cmp(b));
-    let mid = gaps.len() / 2;
-    let median = if gaps.len() % 2 == 0 {
-        (gaps[mid - 1] + gaps[mid]) * 0.5
-    } else {
-        gaps[mid]
-    };
-    (median * 2.5).clamp(1.25, 3.5)
-}
-
-fn split_oversized_group(lines: &[SlicedLine]) -> Vec<Vec<SlicedLine>> {
-    const MAX_LINES: usize = 6;
-    const MAX_DURATION: f32 = 18.0;
-    let mut out = Vec::new();
-    let mut cur = lines.to_vec();
-    let mut guard = 0usize;
-    while cur.len() > MAX_LINES
-        || (cur.len() > 1 && cur.last().unwrap().render_end_time - cur[0].line.start > MAX_DURATION)
-    {
-        guard += 1;
-        if guard > 1000 {
-            break;
-        }
-        let mut best_split: Option<(usize, f32)> = None;
-        for idx in 2..cur.len().saturating_sub(1) {
-            let gap = cur[idx].line.start - cur[idx - 1].render_end_time;
-            if gap.is_finite()
-                && best_split.map(|(_, bg)| gap > bg).unwrap_or(true)
-            {
-                best_split = Some((idx, gap));
-            }
-        }
-        let split_at = best_split
-            .map(|(i, _)| i)
-            .unwrap_or_else(|| 4usize.min(cur.len() - 1))
-            .max(1);
-        let left = cur[..split_at].to_vec();
-        let right = cur[split_at..].to_vec();
-        out.extend(split_oversized_group(&left));
-        cur = right;
-    }
-    if !cur.is_empty() {
-        out.push(cur);
-    }
-    out
-}
-
-fn group_paragraphs(lines: &[SlicedLine], thresh: f32) -> Vec<Vec<SlicedLine>> {
-    let mut out = Vec::new();
-    let mut acc: Vec<SlicedLine> = Vec::new();
-    for (idx, sline) in lines.iter().enumerate() {
-        if idx > 0 {
-            let prev = &lines[idx - 1];
-            let gap = sline.line.start - prev.render_end_time;
-            if gap >= thresh && !acc.is_empty() {
-                out.extend(split_oversized_group(&acc));
-                acc.clear();
-            }
-        }
-        acc.push(sline.clone());
-    }
-    if !acc.is_empty() {
-        out.extend(split_oversized_group(&acc));
-    }
-    out
-}
-
-fn classify_paragraph(lines: &[SlicedLine], idx: usize, total: usize) -> ParagraphKind {
-    if lines.iter().any(|l| l.line.mood == ParagraphMood::Chorus) {
-        return ParagraphKind::Chorus;
-    }
-    if idx + 1 == total {
-        return ParagraphKind::Outro;
-    }
-    let dur = lines.last().unwrap().render_end_time - lines[0].line.start;
-    let words_cnt: usize = lines
-        .iter()
-        .map(|l| {
-            l.line
-                .segments
-                .iter()
-                .filter(|w| !w.text.trim().is_empty())
-                .count()
-                .max(l.line.full_text.split_whitespace().count())
-        })
-        .sum();
-    let exclam_cnt: usize = lines
-        .iter()
-        .map(|l| {
-            l.line
-                .full_text
-                .chars()
-                .filter(|c| matches!(c, '!' | '?' | '！' | '？' | '…'))
-                .count()
-        })
-        .sum();
-    if dur <= 3.5 || words_cnt <= 3 {
-        ParagraphKind::Breath
-    } else if exclam_cnt >= 2 || (words_cnt as f32 / dur.max(1.0)) > 2.5 {
-        ParagraphKind::Lift
-    } else {
-        ParagraphKind::Verse
-    }
-}
-
-struct WordByteSpan {
-    start_char: usize,
-    end_char: usize,
-    start_time: f32,
-    end_time: f32,
-}
-
-fn word_spans_for_line(line: &LyricLine) -> Vec<WordByteSpan> {
-    let chars: Vec<(usize, char)> = line.full_text.char_indices().collect();
-    if line.segments.len() >= 2 {
-        let mut cursor_byte = 0usize;
-        let mut spans = Vec::with_capacity(line.segments.len());
-        let mut ok = true;
-        for w in &line.segments {
-            if w.text.is_empty() {
-                continue;
-            }
-            if let Some(rel) = line.full_text[cursor_byte..].find(&w.text) {
-                let b0 = cursor_byte + rel;
-                let b1 = b0 + w.text.len();
-                let c0 = line.full_text[..b0].chars().count();
-                let c1 = line.full_text[..b1].chars().count();
-                spans.push(WordByteSpan {
-                    start_char: c0,
-                    end_char: c1,
-                    start_time: w.start,
-                    end_time: w.end,
-                });
-                cursor_byte = b1;
-            } else {
-                ok = false;
-                break;
-            }
-        }
-        if ok && !spans.is_empty() {
-            return spans;
-        }
-    }
-    let total_chars = chars.len().max(1);
-    let dur = (line.end - line.start).max(0.05);
-    let mut out = Vec::new();
-    let mut i = 0usize;
-    while i < chars.len() {
-        let c = chars[i].1;
-        let is_ascii_word = c.is_ascii_alphanumeric();
-        let start_c = i;
-        i += 1;
-        if is_ascii_word {
-            while i < chars.len() && (chars[i].1.is_ascii_alphanumeric() || chars[i].1 == '\'' || chars[i].1 == '-') {
-                i += 1;
-            }
-        }
-        while i < chars.len() && !chars[i].1.is_alphanumeric() {
-            i += 1;
-        }
-        out.push(WordByteSpan {
-            start_char: start_c,
-            end_char: i,
-            start_time: line.start + dur * (start_c as f32 / total_chars as f32),
-            end_time: line.start + dur * (i as f32 / total_chars as f32),
-        });
-    }
-    out
-}
-
-fn slice_lyric_line(line: &LyricLine, start_char: usize, end_char: usize) -> LyricLine {
-    let total_chars = line.full_text.chars().count();
-    let c0 = start_char.min(total_chars);
-    let c1 = end_char.clamp(c0, total_chars);
-    if c0 == 0 && c1 == total_chars {
-        return line.clone();
-    }
-    let byte_at = |ci: usize| {
-        line.full_text
-            .char_indices()
-            .nth(ci)
-            .map(|(b, _)| b)
-            .unwrap_or(line.full_text.len())
-    };
-    let b0 = byte_at(c0);
-    let b1 = byte_at(c1);
-    let sub_text = line.full_text[b0..b1].to_string();
-    let mut sub_words: Vec<WordSegment> = Vec::new();
-
-    if !line.segments.is_empty() {
-        let mut cursor_c = 0usize;
-        for w in &line.segments {
-            if w.text.is_empty() {
-                continue;
-            }
-            let w_chars = w.text.chars().count();
-            let w_start = cursor_c;
-            let w_end = cursor_c + w_chars;
-            cursor_c = w_end;
-            let ov0 = w_start.max(c0);
-            let ov1 = w_end.min(c1);
-            if ov1 <= ov0 {
-                continue;
-            }
-            let wb0 = w.text.char_indices().nth(ov0 - w_start).map(|(b, _)| b).unwrap_or(w.text.len());
-            let wb1 = w.text.char_indices().nth(ov1 - w_start).map(|(b, _)| b).unwrap_or(w.text.len());
-            let span = (w_end - w_start).max(1) as f32;
-            let wdur = w.end - w.start;
-            let txt = w.text[wb0..wb1].to_string();
-            let word_like = !txt.trim().is_empty();
-            sub_words.push(WordSegment {
-                text: txt,
-                start: w.start + wdur * ((ov0 - w_start) as f32 / span),
-                end: w.start + wdur * ((ov1 - w_start) as f32 / span),
-                is_word_like: word_like,
-                is_keyword: w.is_keyword,
-                chars: Vec::new(),
-            });
-        }
-    }
-    if sub_words.is_empty() {
-        let n = total_chars.max(1) as f32;
-        let dur = line.end - line.start;
-        let word_like = !sub_text.trim().is_empty();
-        sub_words.push(WordSegment {
-            text: sub_text.clone(),
-            start: line.start + dur * (c0 as f32 / n),
-            end: line.start + dur * (c1 as f32 / n),
-            is_word_like: word_like,
-            is_keyword: false,
-            chars: Vec::new(),
-        });
-    }
-    let st = sub_words[0].start;
-    let en = sub_words.last().unwrap().end;
-    LyricLine {
-        start: st,
-        end: en,
-        mood: line.mood,
-        paragraph_id: line.paragraph_id,
-        full_text: sub_text,
-        segments: sub_words,
-    }
-}
-
 struct LinePiece {
     line: Option<LyricLine>,
     start_time: f32,
@@ -1578,87 +1298,13 @@ struct LinePiece {
     is_bridge: bool,
 }
 
-fn split_sline_shots(sline: &SlicedLine) -> Vec<(LyricLine, f32, f32)> {
-    const MAX_CHARS: usize = 18;
-    const MAX_LINE_SECS: f32 = 6.0;
-    const MAX_SPLIT: usize = 3;
-
-    let full = &sline.line;
-    let char_count = full.full_text.chars().filter(|c| !c.is_whitespace()).count();
-    let dur = full.end - full.start;
-    if char_count <= MAX_CHARS && dur <= MAX_LINE_SECS {
-        return vec![(full.clone(), full.start, sline.render_end_time)];
-    }
-    let spans = word_spans_for_line(full);
-    let splits = ((char_count as f32 / MAX_CHARS as f32).max(dur / MAX_LINE_SECS).ceil() as usize)
-        .max(2)
-        .min(spans.len())
-        .min(MAX_SPLIT);
-    if splits < 2 {
-        return vec![(full.clone(), full.start, sline.render_end_time)];
-    }
-    let total_chars = full.full_text.chars().count();
-    let mut cuts = Vec::new();
-    let mut prev: isize = -1;
-    for e in 1..splits {
-        let target = (total_chars as f32 * e as f32) / splits as f32;
-        let mut best: Option<usize> = None;
-        let hi = spans.len().saturating_sub(1 + (splits - e));
-        for r in ((prev + 1) as usize)..=hi {
-            let offset = spans[r + 1].start_char as f32;
-            let better = match best {
-                None => true,
-                Some(b) => (offset - target).abs() < (spans[b + 1].start_char as f32 - target).abs(),
-            };
-            if better {
-                best = Some(r);
-            }
-        }
-        let Some(b) = best else { break };
-        cuts.push(b);
-        prev = b as isize;
-    }
-    if cuts.is_empty() {
-        return vec![(full.clone(), full.start, sline.render_end_time)];
-    }
-    let mut bounds: Vec<isize> = Vec::with_capacity(cuts.len() + 2);
-    bounds.push(-1);
-    for c in cuts {
-        bounds.push(c as isize);
-    }
-    bounds.push(spans.len() as isize - 1);
-
-    let mut pieces = Vec::new();
-    for t in 0..(bounds.len() - 1) {
-        let i_span = &spans[(bounds[t] + 1) as usize];
-        let a_span = &spans[bounds[t + 1] as usize];
-        let is_first = t == 0;
-        let is_last = t == bounds.len() - 2;
-        let sc = if is_first { 0 } else { i_span.start_char };
-        let ec = if is_last {
-            total_chars
-        } else {
-            spans[(bounds[t + 1] + 1) as usize].start_char
-        };
-        let sub = slice_lyric_line(full, sc, ec);
-        let st = if is_first { full.start } else { i_span.start_time };
-        let lt = if is_last {
-            sline.render_end_time
-        } else {
-            a_span.end_time
-        };
-        pieces.push((sub, st, lt));
-    }
-    pieces
-}
-
-fn build_paragraph_pieces(lines: &[SlicedLine], p_start: f32, p_end: f32) -> Vec<LinePiece> {
+fn build_paragraph_pieces(song: &LyricSong, lines: &[SlicedLine], p_start: f32, p_end: f32) -> Vec<LinePiece> {
     const BRIDGE_GAP: f32 = 3.0;
     const TAIL_HOLD: f32 = 0.6;
     const MAX_BRIDGE_SECS: f32 = 10.0;
     const TARGET_BRIDGE_CHUNK: f32 = 7.0;
 
-    let raw: Vec<(LyricLine, f32, f32)> = lines.iter().flat_map(split_sline_shots).collect();
+    let raw: Vec<(LyricLine, f32, f32)> = lines.iter().flat_map(|row| super::lines::split(song, row)).collect();
     let mut out: Vec<LinePiece> = Vec::new();
     let mut cursor = if let Some(first) = raw.first() {
         p_start.min(first.1)
@@ -1877,15 +1523,18 @@ pub fn build_program(song: &LyricSong, profiles: &[ShotProfile]) -> HanabiProgra
             .collect();
         (plans, None, duration)
     } else {
-        let sliced = build_sliced_lines(&song.lines);
-        let thresh = gap_threshold(&sliced);
-        let groups = group_paragraphs(&sliced, thresh);
-        let max_lyric_end = sliced
-            .iter()
-            .map(|l| l.render_end_time)
-            .fold(0.0f32, f32::max);
-        let prog_end = max_lyric_end.max(duration);
-        let first_start = sliced[0].line.start;
+        let rows = song.paragraphs(true);
+        let groups: Vec<Vec<SlicedLine>> = rows.iter().map(|draft| {
+            draft.lines.iter().map(|row| SlicedLine {
+                start: song.lines[row.source_index].start,
+                source_index: row.source_index,
+                render_end_time: row.render_end as f32,
+            }).collect()
+        }).collect();
+        let max_lyric_end = groups.iter().flatten().map(|l| l.render_end_time).fold(0., f32::max);
+        // VisualizerHanabi compiles lyrics without an instrumental duration override.
+        let prog_end = max_lyric_end;
+        let first_start = song.lines[0].start;
         let has_intro = first_start >= 3.0;
         let mut plans = Vec::new();
         if has_intro {
@@ -1900,16 +1549,16 @@ pub fn build_program(song: &LyricSong, profiles: &[ShotProfile]) -> HanabiProgra
         for (i, grp) in groups.iter().enumerate() {
             let next_start = groups
                 .get(i + 1)
-                .map(|g| g[0].line.start)
+                .map(|g| g[0].start)
                 .unwrap_or(prog_end);
             let st = if i == 0 && !has_intro {
                 first_start.min(0.0)
             } else {
-                grp[0].line.start
+                grp[0].start
             };
             let le = grp.last().unwrap().render_end_time;
             plans.push(RawPlan {
-                kind: classify_paragraph(grp, i, groups.len()),
+                kind: folia_lyrics::classify(&rows[i].lines, i, groups.len()),
                 lines: grp.clone(),
                 start_time: st,
                 end_time: next_start,
@@ -1926,7 +1575,7 @@ pub fn build_program(song: &LyricSong, profiles: &[ShotProfile]) -> HanabiProgra
 
     for p_idx in 0..plans.len() {
         let plan = &plans[p_idx];
-        let pieces = build_paragraph_pieces(&plan.lines, plan.start_time, plan.end_time);
+        let pieces = build_paragraph_pieces(song, &plan.lines, plan.start_time, plan.end_time);
         let mut shots = Vec::with_capacity(pieces.len());
         for (s_idx, piece) in pieces.iter().enumerate() {
             let profile_index = select_profile_index(
@@ -2344,7 +1993,9 @@ pub fn build_timeline(
         let end = shots[r].end;
         let o = last_s.unwrap_or(end);
         let (l, u) = if r + 1 < count {
-            let l = o.clamp(end - s_arr[r + 1], end - 0.15);
+            // A very short shot can have less than 150 ms of lead time.
+            // timeline.ts applies the upper bound last, even if the bounds cross.
+            let l = o.max(end - s_arr[r + 1]).min(end - 0.15);
             let u = (end + c_arr[r + 1] - l).clamp(0.35, 0.9);
             (l, u)
         } else if let Some(ex) = exit_start {
@@ -2677,6 +2328,28 @@ pub enum CollageItem {
     },
 }
 
+impl CollageItem {
+    pub(super) fn is_back(&self) -> bool {
+        matches!(self, Self::Strip { .. } | Self::Echo { .. } | Self::Patch { .. }
+            | Self::Window { .. } | Self::Headline { .. } | Self::Sticker { back_layer: true, .. })
+    }
+
+    pub(super) fn end_time(&self) -> f32 {
+        match self {
+            Self::Pop { at, duration, .. } | Self::Floater { at, duration, .. } => at + duration,
+            Self::Whoosh { at, duration, .. } => at + duration + 0.55,
+            Self::Strip { exit_at, exit_duration, .. }
+            | Self::Echo { exit_at, exit_duration, .. }
+            | Self::Patch { exit_at, exit_duration, .. }
+            | Self::Window { exit_at, exit_duration, .. }
+            | Self::Sticker { exit_at, exit_duration, .. }
+            | Self::Tape { exit_at, exit_duration, .. }
+            | Self::Label { exit_at, exit_duration, .. }
+            | Self::Headline { exit_at, exit_duration, .. } => exit_at + exit_duration,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct RectBox {
     pub x: f32,
@@ -2868,8 +2541,8 @@ pub fn build_collage(inp: &CollageInput<'_>) -> CollagePlan {
             return None;
         }
         let p = inp.unit * if axis_x { 0.13 } else { 0.11 };
-        let col = if r.next_f32() < 0.5 { inp.palette.paper } else { pick_col(r) };
         let rot = if axis_x { (r.next_f32() - 0.5) * 0.08 } else { 0.0 };
+        let col = if r.next_f32() < 0.5 { inp.palette.paper } else { pick_col(r) };
         if axis_x {
             let cy = if dir < 0.0 {
                 inp.bounds.y - p * 0.75
@@ -2935,19 +2608,7 @@ pub fn build_collage(inp: &CollageInput<'_>) -> CollagePlan {
             let pad = inp.unit * 0.045;
             let dark = matches!(inp.block, BlockStyle::None | BlockStyle::Outline | BlockStyle::Marker);
             let pat_idx = ((rng.next_f32() * 3.0).floor() as usize) % 3;
-            let p1 = CollageItem::Patch {
-                x: bcx + inp.unit * 0.04 * sign(&mut rng),
-                y: bcy + inp.unit * 0.04 * sign(&mut rng) * 0.6,
-                width: inp.bounds.w + pad * 1.2,
-                height: inp.bounds.h + pad * 1.2,
-                rotation: (rng.next_f32() - 0.5) * 0.09,
-                color: if dark { PATCH_DARK_BG } else { pick_col(&mut rng) },
-                pattern: PatchPattern::Plain,
-                dark,
-                at: inp.enter_at - 0.2,
-                exit_at: inp.exit_at,
-                exit_duration: inp.exit_duration,
-            };
+            // collagePlan samples the patterned card first but draws it last.
             let px2 = bcx + inp.unit * 0.012 * sign(&mut rng);
             let py2 = bcy + inp.unit * 0.012 * sign(&mut rng) * 0.6;
             let pw2 = inp.bounds.w + pad * 2.0;
@@ -2965,6 +2626,19 @@ pub fn build_collage(inp: &CollageInput<'_>) -> CollagePlan {
                 exit_at: inp.exit_at,
                 exit_duration: inp.exit_duration,
             };
+            let p1 = CollageItem::Patch {
+                x: bcx + inp.unit * 0.04 * sign(&mut rng),
+                y: bcy + inp.unit * 0.04 * sign(&mut rng) * 0.6,
+                width: inp.bounds.w + pad * 1.2,
+                height: inp.bounds.h + pad * 1.2,
+                rotation: (rng.next_f32() - 0.5) * 0.09,
+                color: if dark { PATCH_DARK_BG } else { pick_col(&mut rng) },
+                pattern: PatchPattern::Plain,
+                dark,
+                at: inp.enter_at - 0.2,
+                exit_at: inp.exit_at,
+                exit_duration: inp.exit_duration,
+            };
             items.push(p1);
             items.push(p2);
 
@@ -2975,7 +2649,6 @@ pub fn build_collage(inp: &CollageInput<'_>) -> CollagePlan {
                 let ty = if c_idx < 2 { py2 - ph2 * 0.5 } else { py2 + ph2 * 0.5 };
                 let sgn = if c_idx == 0 || c_idx == 2 { -1.0 } else { 1.0 };
                 let len = inp.unit * (0.12 + rng.next_f32() * 0.04);
-                let pat = tape_pats[((rng.next_f32() * 3.0).floor() as usize) % 3];
                 items.push(CollageItem::Tape {
                     x: tx,
                     y: ty,
@@ -2983,7 +2656,7 @@ pub fn build_collage(inp: &CollageInput<'_>) -> CollagePlan {
                     width: len * 0.3,
                     rotation: sgn * (0.62 + rng.next_f32() * 0.2),
                     color: pick_col(&mut rng),
-                    pattern: pat,
+                    pattern: tape_pats[((rng.next_f32() * 3.0).floor() as usize) % 3],
                     at: inp.enter_at + delay,
                     exit_at: inp.exit_at,
                     exit_duration: inp.exit_duration,
@@ -2991,8 +2664,8 @@ pub fn build_collage(inp: &CollageInput<'_>) -> CollagePlan {
             }
             for e in 0..round_cnt(1.5, 1) {
                 let (cx, cy) = corner_pt((corner_i + 1 + e * 2) % 4, inp.unit * 0.03);
-                let sz = inp.unit * (0.065 + rng.next_f32() * 0.04);
                 let sh = STICKER_SHAPES[((rng.next_f32() * 7.0).floor() as usize) % 7];
+                let sz = inp.unit * (0.065 + rng.next_f32() * 0.04);
                 items.push(CollageItem::Sticker {
                     shape: sh,
                     x: clamp_x(cx, sz * 0.6),
@@ -3102,8 +2775,8 @@ pub fn build_collage(inp: &CollageInput<'_>) -> CollagePlan {
             });
             for e in 0..round_cnt(2.0, 1) {
                 let (cx, cy) = corner_pt(if e == 0 { 0 } else { 2 }, inp.unit * 0.035);
-                let sz = inp.unit * (0.065 + rng.next_f32() * 0.04);
                 let sh = STICKER_SHAPES[((rng.next_f32() * 7.0).floor() as usize) % 7];
+                let sz = inp.unit * (0.065 + rng.next_f32() * 0.04);
                 items.push(CollageItem::Sticker {
                     shape: sh,
                     x: clamp_x(cx, sz * 0.6),
@@ -3124,12 +2797,14 @@ pub fn build_collage(inp: &CollageInput<'_>) -> CollagePlan {
             for t in 0..cnt {
                 let (cx, cy) = corner_pt(t % 4, inp.unit * (0.03 + 0.03 * (t / 4) as f32));
                 let jitter = inp.unit * 0.03;
-                let sz = inp.unit * (0.065 + rng.next_f32() * 0.04);
                 let sh = STICKER_SHAPES[((rng.next_f32() * 7.0).floor() as usize) % 7];
+                let x = cx + (rng.next_f32() - 0.5) * jitter;
+                let y = cy + (rng.next_f32() - 0.5) * jitter;
+                let sz = inp.unit * (0.065 + rng.next_f32() * 0.04);
                 items.push(CollageItem::Sticker {
                     shape: sh,
-                    x: clamp_x(cx + (rng.next_f32() - 0.5) * jitter, sz * 0.6),
-                    y: clamp_y(cy + (rng.next_f32() - 0.5) * jitter, sz * 0.6),
+                    x: clamp_x(x, sz * 0.6),
+                    y: clamp_y(y, sz * 0.6),
                     size: sz,
                     rotation: (rng.next_f32() - 0.5) * 0.7,
                     color: pick_col(&mut rng),

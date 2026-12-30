@@ -1584,37 +1584,17 @@ pub fn emit_collage_item(
         CollageItem::Echo {
             axis_x, text, size, alpha, x, y, width, height, rotation, color, speed, at, exit_at, exit_duration,
         } => {
-            let n = cheb_smooth((t - *at) / 0.6);
+            let n = ease_out_cubic((t - *at) / 0.6);
             let r = clamp01((t - *exit_at) / (*exit_duration).max(0.05));
             let a = *alpha * n * (1.0 - r) * alpha_mul;
             if a <= 0.002 {
                 return;
             }
             let sc = 1.0 + 0.06 * (1.0 - n);
-            let f_px = (*size * sc).max(10.0);
-            let step = (text.chars().count().max(1) as f32 * f_px * 0.85 + f_px * 0.6).max(f_px * 2.0);
-            if *axis_x {
-                let shift = wrap_mod(*speed * t, step);
-                let copies = (*width / step).ceil() as isize + 2;
-                let (sr, cr) = rotation.sin_cos();
-                for k in (-copies / 2)..=(copies / 2) {
-                    let u = k as f32 * step + shift;
-                    emit_centered_text_glyphs(
-                        text, ox + *x + cr * u, oy + *y + sr * u,
-                        f_px, 0.04, *rotation, *color, a * 0.72, font_style, atlas, glyphs_out,
-                    );
-                }
-            } else {
-                let shift = wrap_mod(*speed * t, f_px * 2.2);
-                let copies = (*height / (f_px * 2.2)).ceil() as isize + 2;
-                for k in (-copies / 2)..=(copies / 2) {
-                    let v = k as f32 * f_px * 2.2 + shift;
-                    emit_centered_text_glyphs(
-                        text, ox + *x, oy + *y + v,
-                        f_px, 0.04, *rotation, *color, a * 0.72, font_style, atlas, glyphs_out,
-                    );
-                }
-            }
+            super::echo::emit(
+                text, *size, *axis_x, [ox + *x, oy + *y], if *axis_x { *width } else { *height },
+                *rotation, *speed * t, sc, rgb_u32_to_rgba(*color, a), atlas, glyphs_out,
+            );
         }
         CollageItem::Patch {
             x, y, width, height, rotation, color, pattern, dark, at, exit_at, exit_duration,

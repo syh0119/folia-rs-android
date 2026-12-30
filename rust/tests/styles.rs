@@ -78,19 +78,21 @@ fn only_native_modes_are_registered() {
     for (i, name) in [
         "sonnet", "lumiere", "classic", "nebbia", "still", "partita", "tilt", "cadenza",
         "claddagh", "monet", "tempera", "hanabi", "machi", "metaphor", "cappella",
+        "fume",
+        "pendolo",
+        "miro",
+        "diorama",
+        "tune",
     ]
     .into_iter()
     .enumerate()
     {
         assert_eq!(VisualMode::named(name).unwrap() as usize, i);
     }
-    assert_eq!(names.len(), 15);
+    assert_eq!(names.len(), 20);
 
     // Every unported / non-1:1 style must return None so SodaPulse falls back to WebView.
     for unported in [
-        "diorama",
-        "fume",
-        "pendolo",
         "huajian",
         "cinerama",
         "wavelight",
@@ -330,6 +332,40 @@ fn still_vulkan_offscreen_render_verifies_vignette_and_seek() {
             .filter(|px| px[0] < 80 && px[1] < 80 && px[2] < 80)
             .count();
         assert!(dark_ink > 100, "still daylight ink missing ({width}x{height}): dark_ink={dark_ink}");
+    }
+}
+
+
+#[test]
+fn centered_glyphs_use_the_font_baseline_at_each_device_scale() {
+    use fonts::FontStyleKind;
+    use upstream_glow::{Transform2D, emit_word_quads_sheared};
+    let mut atlas = GlyphAtlas::for_migrated_styles();
+    for (text, size, style, factor) in [
+        ("H", 20., FontStyleKind::SansBold, 1.),
+        ("g", 64., FontStyleKind::SerifRegular, 1.),
+        ("星", 80., FontStyleKind::SansBold, 2.),
+    ] {
+        let glyph = atlas.get_or_rasterize(text, size * factor, style);
+        assert!(glyph.baseline > 0.0 && glyph.height > 0.0);
+        let unit = size / glyph.bucket_px;
+        let x = (glyph.left + (glyph.width - glyph.advance) * 0.5) * unit;
+        let y = (glyph.baseline - glyph.top + glyph.height * 0.5) * unit;
+        let transform = Transform2D::IDENTITY.translate(220., 130.).rotate(0.4);
+        let mut quads = Vec::new();
+        emit_word_quads_sheared(&mut quads, &mut atlas, text, size, style,
+            transform, factor, [1.; 4], 0.25);
+        assert_eq!(quads.len(), 1);
+        let (px, py) = transform.apply_point(x - y * 0.25, y);
+        assert!((quads[0].center[0] / factor - px).abs() < 0.001);
+        assert!((quads[0].center[1] / factor - py).abs() < 0.001);
+        // The shaped text path places its own baseline and must not add it twice.
+        let shape = atlas.classic_word(text, fonts::classic::TextStyle {
+            serif: style == FontStyleKind::SerifRegular, bold: style == FontStyleKind::SansBold, rtl: false,
+        });
+        let from_run = shape.baseline / fonts::classic::EM;
+        assert!((glyph.baseline / glyph.bucket_px - from_run).abs() < 0.03);
+        assert_eq!(atlas.classic_glyph(shape.glyphs[0].cache_key).unwrap().baseline, 0.0);
     }
 }
 
@@ -708,7 +744,7 @@ fn cadenza_upstream_matches_spec_envelopes_collision_and_seek() {
             ..Default::default()
         };
         for t in [1.2, 4.5, 8.16, 11.70, 14.8] {
-            let bg = cache.build_frame(&song, t, 0.45, opts, w, h, &mut atlas, &mut quads);
+            let bg = cache.build_frame(&song, t, 1.0 / 60.0, false, 0.45, opts, w, h, &mut atlas, &mut quads);
             assert!(bg.iter().all(|c| c.is_finite()));
             assert!(!quads.is_empty(), "cadenza emitted no quads at t={t}");
             for q in &quads {
@@ -721,14 +757,14 @@ fn cadenza_upstream_matches_spec_envelopes_collision_and_seek() {
     }
 
     // Before first line starts (0.1s), active_line is None -> emits 0 quads cleanly.
-    let _ = cache.build_frame(&song, 0.1, 0.0, MotionOptions::default(), 512.0, 896.0, &mut atlas, &mut quads);
+    let _ = cache.build_frame(&song, 0.1, 1.0 / 60.0, false, 0.0, MotionOptions::default(), 512.0, 896.0, &mut atlas, &mut quads);
     assert!(quads.is_empty());
 
     // Continuous 60fps progression check.
     let opts = MotionOptions::default();
     for step in 0..90 {
         let t = 6.55 + step as f32 * (1.0 / 60.0);
-        cache.build_frame(&song, t, 0.35, opts, 512.0, 896.0, &mut atlas, &mut quads);
+        cache.build_frame(&song, t, 1.0 / 60.0, false, 0.35, opts, 512.0, 896.0, &mut atlas, &mut quads);
         assert!(!quads.is_empty());
         assert!(quads.len() < quad::MAX_QUADS);
     }
@@ -789,6 +825,8 @@ fn cadenza_vulkan_offscreen_render_verifies_orientations_and_seek() {
             let bg = cache.build_frame(
                 &song,
                 t,
+                1.0 / 60.0,
+                false,
                 0.4,
                 opts,
                 width as f32,
@@ -1479,13 +1517,13 @@ fn tempera_vulkan_offscreen_render_verifies_orientations_inversion_and_seek() {
             mapped_at_creation: false,
         });
 
-        let mut render_bytes = |t: f32| -> (Vec<u8>, usize, usize) {
+        let mut render_bytes = |t: f32, daylight: bool| -> (Vec<u8>, usize, usize) {
             let ranges = engine.prepare_frame(
                 &song,
                 width,
                 height,
                 t,
-                MotionOptions::default(),
+                MotionOptions { daylight, ..Default::default() },
                 &mut atlas,
                 false,
             );
@@ -1527,9 +1565,9 @@ fn tempera_vulkan_offscreen_render_verifies_orientations_inversion_and_seek() {
             (data, engine.vertex_count(), engine.glyph_count())
         };
 
-        let (f1, v1, g1) = render_bytes(7.80);
-        let (f2, v2, g2) = render_bytes(11.40);
-        let (f3, v3, g3) = render_bytes(19.50);
+        let (f1, v1, g1) = render_bytes(7.80, false);
+        let (f2, v2, g2) = render_bytes(11.40, false);
+        let (f3, v3, g3) = render_bytes(19.50, false);
         assert_ne!(f1, f2, "tempera must update on seek ({width}x{height})");
         assert_ne!(f2, f3, "tempera credits/outro must update ({width}x{height})");
         assert!(v1 > 0 && v2 > 0, "tempera geometry vertices empty ({v1}, {v2})");
@@ -1547,8 +1585,17 @@ fn tempera_vulkan_offscreen_render_verifies_orientations_inversion_and_seek() {
         );
 
         // Seek back to 7.80 must match f1 byte-for-byte.
-        let (f1_back, _, _) = render_bytes(7.80);
+        let (f1_back, _, _) = render_bytes(7.80, false);
         assert_eq!(f1, f1_back, "tempera seek-back determinism failed ({width}x{height})");
+
+        // Changing the theme while paused must rebuild the same scene as a fresh seek.
+        let night = render_bytes(8.16, false).0;
+        let toggled = render_bytes(8.16, true).0;
+        assert!(night != toggled);
+        render_bytes(11.40, true);
+        let fresh = render_bytes(8.16, true).0;
+        assert!(toggled == fresh, "Tempera kept stale night colours at {width}x{height}");
+        assert!(night == render_bytes(8.16, false).0);
     }
 }
 
@@ -1825,6 +1872,30 @@ fn hanabi_vulkan_offscreen_render_verifies_orientations_bloom_and_seek() {
 }
 
 #[test]
+fn machi_paused_board_changes_are_immediate_and_retiming_refreshes_the_screen() {
+    use machi_upstream::MachiCpuState;
+    let song = fixture();
+    let mut atlas = GlyphAtlas::for_migrated_styles();
+    let opts = MotionOptions::default();
+    let mut cpu = MachiCpuState::new(&song, opts, &mut atlas);
+    let mut draw = |song: &lyrics::LyricSong, t, paused| {
+        let result = cpu.prepare(song, 960, 540, t, 1. / 60., &folia_core::AudioFrame::default(),
+            paused, opts, &mut atlas, false, false);
+        (cpu.switch_elapsed, result.6.is_some(), cpu.chorus)
+    };
+    let initial = draw(&song, 1.65, true);
+    assert!(initial.0 >= 0.30 && initial.1);
+    let switched = draw(&song, 8.16, true);
+    assert!(switched.0 >= 0.30 && switched.1);
+    assert_eq!(draw(&song, 8.16, true), (switched.0, false, switched.2));
+    let retimed = lyrics::build_song_from_lrc(
+        &include_str!("lyrics.json").replace("7230", "7250"), 25000,
+    ).unwrap();
+    assert!(draw(&retimed, 8.16, true).1, "stale word timings on the board");
+    assert!(draw(&retimed, 11.40, false).0 < 0.30);
+}
+
+#[test]
 fn machi_all_three_scenes_and_beat_stability() {
     use folia_core::AudioFrame;
     use machi_upstream::MachiCpuState;
@@ -1841,9 +1912,20 @@ fn machi_all_three_scenes_and_beat_stability() {
 
     for scene in [ResolvedScene::Konbini, ResolvedScene::Station, ResolvedScene::Kowloon] {
         let pal = MachiPalette::build(&theme, "test-seed", scene);
-        let (sign_canvas, uvs) = build_sign_atlas(&mut atlas, fonts::FontStyleKind::SansBold, &pal, &song);
+        let (sign_canvas, uvs) = build_sign_atlas(
+            &mut atlas,
+            fonts::FontStyleKind::SansBold,
+            &pal,
+            &song,
+            scene,
+            "test-seed",
+        );
         assert_eq!(sign_canvas.width, 2048);
-        assert_eq!(sign_canvas.height, 1024);
+        let expected_height = match scene {
+            ResolvedScene::Kowloon => 764,
+            ResolvedScene::Konbini | ResolvedScene::Station => 1024,
+        };
+        assert_eq!(sign_canvas.height, expected_height);
         let stage = match scene {
             ResolvedScene::Konbini => build_konbini_stage("test-seed", &song.lines, &uvs),
             ResolvedScene::Station => build_station_stage("test-seed", &uvs),
@@ -2024,8 +2106,8 @@ fn metaphor_all_19_diagrams_compositions_and_stability() {
     let song = fixture();
     let mut atlas = GlyphAtlas::for_migrated_styles();
     let mut cache = MetaphorGlyphCache::new();
-    let line = &song.lines[2];
-    let toks = tokenize_lyric_line(line);
+    let line = &song.source.lines[2];
+    let toks = tokenize_lyric_line(line, song.source_timing.get(2));
     for comp in [
         Composition::Block,
         Composition::Justify,
@@ -2064,6 +2146,49 @@ fn metaphor_all_19_diagrams_compositions_and_stability() {
         assert!(dev_u.res_dpr_time[0].is_finite());
         assert!(cpu.shape_instances.len() <= 512);
     }
+}
+
+#[test]
+fn metaphor_tokens_preserve_mixed_graphemes_gaps_and_title_time() {
+    use metaphor_upstream::typography::{tokenize_lyric_line, tokenize_plain_text};
+    let input = r#"{"wordTimed":true,"lines":[{"t":0,"d":2400,"x":"Hello, é月!",
+        "w":[{"t":100,"d":100,"x":"He"},{"t":900,"d":300,"x":"llo"},
+             {"t":1500,"d":100,"x":"é"},{"t":1800,"d":200,"x":"月"}]}]}"#;
+    let song = lyrics::build_song_from_lrc(input, 3000).unwrap();
+    let tokens = tokenize_lyric_line(&song.source.lines[0], song.source_timing.first());
+    let parts: Vec<_> = tokens.iter().map(|s| (s.text.as_str(), s.word_like, s.space)).collect();
+    assert_eq!(parts, [("Hello",true,false), (",",false,false), (" ",false,true),
+        ("e\u{301}",true,false), ("月",true,false), ("!",false,false)]);
+    let times: Vec<_> = tokens.iter().flat_map(|s| &s.chars).map(|g| (g.t0, g.t1)).collect();
+    assert_eq!(times, [(0.1,0.15), (0.15,0.2), (0.9,1.), (1.,1.1), (1.1,1.2),
+        (1.5,1.5), (1.5,1.5), (1.5,1.6), (1.8,2.), (2.,2.)]);
+    assert!(tokenize_plain_text("", -10.).is_empty());
+    assert!(tokenize_plain_text("  ", -10.).iter().all(|t| t.space));
+    let title = tokenize_plain_text("Sea 月", -10.);
+    assert_eq!(title.iter().flat_map(|t| &t.chars).count(), 5);
+    assert!(title.iter().flat_map(|t| &t.chars).all(|g| (g.t0, g.t1) == (-10., -10.)));
+}
+
+#[test]
+fn metaphor_and_tempera_keep_authored_syllables_after_an_empty_row() {
+    use metaphor_upstream::MetaphorCpuState;
+    let input = r#"{"wordTimed":true,"lines":[{"t":0,"d":100,"x":" "},
+        {"t":200,"d":2200,"x":"Moon, 月!","w":[
+            {"t":200,"d":1200,"x":"Moon","syllables":[{"x":"Mo","t":200,"d":200},
+                {"x":"on","t":1000,"d":400}]},{"t":1800,"d":400,"x":"月"}]}]}"#;
+    let song = lyrics::build_song_from_lrc(input, 3000).unwrap();
+    let mut state = MetaphorCpuState::new(&song, MotionOptions::default(), 1.);
+    let mut atlas = GlyphAtlas::for_migrated_styles();
+    let cue = state.program.cues.iter().position(|c| c.line_index == Some(0)).unwrap();
+    let glyphs = &state.ensure_set(cue, &song, &mut atlas).layout.glyphs;
+    let actual: Vec<_> = glyphs.iter().map(|g| (g.key.as_str(), g.t0, g.t1)).collect();
+    assert_eq!(actual, [("M",0.2,0.3), ("o",0.3,0.4), ("o",1.,1.2), ("n",1.2,1.4),
+        (",",1.8,1.8), ("月",1.8,2.2), ("!",2.2,2.2)]);
+    let p = tempera_upstream::program::build_program(&song, "test", false);
+    let segments = &p.paragraphs[0].lines[0].segments;
+    assert_eq!(segments[0].text, "Moon,");
+    let times: Vec<_> = segments[0].graphemes.iter().map(|g| (g.1, g.2)).collect();
+    assert_eq!(times, [(0.2,0.3), (0.3,0.4), (1.,1.2), (1.2,1.4), (1.4,1.4)]);
 }
 
 #[test]
@@ -2271,6 +2396,12 @@ fn cappella_vulkan_offscreen_render_verifies_orientations_and_seek() {
     let format = wgpu::TextureFormat::Rgba8Unorm;
     let mut atlas = GlyphAtlas::for_migrated_styles();
     let song = fixture();
+    let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+        min_filter: wgpu::FilterMode::Linear,
+        mag_filter: wgpu::FilterMode::Linear,
+        ..Default::default()
+    });
+    let quads = quad::QuadStage::new(&device, &sampler, wgpu::TextureFormat::Rgba16Float, format);
     let mut engine =
         UpstreamCappellaEngine::new(&device, &queue, format, &song, MotionOptions::default());
 
@@ -2317,6 +2448,7 @@ fn cappella_vulkan_offscreen_render_verifies_orientations_and_seek() {
                 t,
                 MotionOptions::default(),
                 &mut atlas,
+                &quads,
                 false,
                 false,
             );

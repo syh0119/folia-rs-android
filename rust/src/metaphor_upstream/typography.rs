@@ -7,7 +7,6 @@ use bytemuck::{Pod, Zeroable};
 use cosmic_text::{Attrs, Buffer, Metrics, Shaping, SwashContent, Weight};
 
 use crate::fonts::GlyphAtlas;
-use crate::lyrics::LyricLine;
 use crate::metaphor_upstream::diagrams::DiagramNote;
 use crate::metaphor_upstream::hash::SeedRng;
 use crate::metaphor_upstream::palette::MetaphorPalette;
@@ -101,112 +100,33 @@ fn is_cjk_char_box(s: &str) -> bool {
     })
 }
 
-#[inline]
-fn is_word_like_tok(s: &str) -> bool {
-    s.chars().any(|c| c.is_alphanumeric())
-}
-
-/// Convert host `LyricLine` into Metaphor word/grapheme tokens (`bn`).
-pub fn tokenize_lyric_line(line: &LyricLine) -> Vec<MetaphorToken> {
-    let mut out = Vec::with_capacity(line.segments.len());
-    for seg in &line.segments {
-        let chars: Vec<CharTiming> = if !seg.chars.is_empty() {
-            seg.chars
-                .iter()
-                .map(|c| CharTiming {
-                    ch: c.ch.clone(),
-                    t0: c.start,
-                    t1: c.end,
-                })
-                .collect()
-        } else {
-            let cs: Vec<char> = seg.text.chars().collect();
-            let n = cs.len().max(1) as f32;
-            let dur = (seg.end - seg.start).max(0.05);
-            cs.into_iter()
-                .enumerate()
-                .map(|(i, c)| CharTiming {
-                    ch: c.to_string(),
-                    t0: seg.start + dur * (i as f32 / n),
-                    t1: seg.start + dur * ((i + 1) as f32 / n),
-                })
-                .collect()
-        };
-        if !chars.is_empty() {
-            out.push(MetaphorToken {
-                text: seg.text.clone(),
-                chars,
-                word_like: seg.is_word_like || is_word_like_tok(&seg.text),
-                space: seg.text.chars().all(|c| c.is_whitespace()),
-            });
-        }
-    }
-    out
-}
-
-/// Convert plain title/interlude text into tokens (`xn`).
-pub fn tokenize_plain_text(text: &str, t: f32) -> Vec<MetaphorToken> {
-    let mut tokens: Vec<MetaphorToken> = Vec::new();
-    let mut cur = String::new();
-    let mut cur_space = None;
-    for ch in text.chars() {
-        let is_sp = ch.is_whitespace();
-        let is_cjk = is_cjk_char_box(&ch.to_string());
-        if cur_space == Some(is_sp) && !is_sp && !is_cjk {
-            cur.push(ch);
-            continue;
-        }
-        if !cur.is_empty() {
-            let chars = cur
-                .chars()
-                .map(|c| CharTiming {
-                    ch: c.to_string(),
-                    t0: t,
-                    t1: t,
-                })
-                .collect();
-            tokens.push(MetaphorToken {
-                word_like: is_word_like_tok(&cur),
-                space: cur_space.unwrap_or(false),
-                text: std::mem::take(&mut cur),
-                chars,
-            });
-        }
-        cur.push(ch);
-        cur_space = Some(is_sp);
-        if is_cjk && !is_sp {
-            let chars = cur
-                .chars()
-                .map(|c| CharTiming {
-                    ch: c.to_string(),
-                    t0: t,
-                    t1: t,
-                })
-                .collect();
-            tokens.push(MetaphorToken {
-                word_like: true,
-                space: false,
-                text: std::mem::take(&mut cur),
-                chars,
-            });
-            cur_space = None;
-        }
-    }
-    if !cur.is_empty() {
-        let chars = cur
-            .chars()
-            .map(|c| CharTiming {
-                ch: c.to_string(),
-                t0: t,
-                t1: t,
-            })
-            .collect();
-        tokens.push(MetaphorToken {
-            word_like: is_word_like_tok(&cur),
-            space: cur_space.unwrap_or(false),
-            text: cur,
+/// A semantic word can span several timed syllables. Keep its original
+/// grapheme timeline, including the zero-duration gaps between timed words.
+pub fn tokenize_lyric_line(
+    line: &folia_core::Line,
+    timing: Option<&crate::lyrics::SourceTiming>,
+) -> Vec<MetaphorToken> {
+    let segments = crate::lyrics::semantic_segments(line, timing, crate::lyrics::Punctuation::Separate);
+    segments.into_iter().map(|segment| {
+        let chars = segment.graphemes.into_iter().map(|g| CharTiming {
+            ch: g.ch, t0: g.start_time, t1: g.end_time,
+        }).collect();
+        MetaphorToken {
+            word_like: segment.is_word_like,
+            space: segment.text.chars().all(folia_lyrics::is_js_space),
+            text: segment.text,
             chars,
-        });
+        }
+    }).collect()
+}
+
+pub fn tokenize_plain_text(text: &str, t: f32) -> Vec<MetaphorToken> {
+    let mut tokens = tokenize_lyric_line(&folia_core::Line {
+        text: text.to_owned(), ..Default::default()
+    }, None);
+    for glyph in tokens.iter_mut().flat_map(|token| &mut token.chars) {
+        glyph.t0 = t;
+        glyph.t1 = t;
     }
     tokens
 }
@@ -241,6 +161,25 @@ fn blur_cell_3x(buf: &mut [f32], scratch: &mut [f32], r: usize) {
     }
 }
 
+// Match the default theme stack and weight in both measurement and rasterization.
+// A different advance here changes the close-up camera as well as the glyph quad.
+fn glyph_buffer(atlas: &mut GlyphAtlas, text: &str, note: bool) -> Buffer {
+    use cosmic_text::Family;
+    let family = if note { None } else { atlas.theme_sans_family().map(str::to_owned) };
+    let attrs = if note {
+        Attrs::new().family(Family::Serif).weight(Weight::MEDIUM)
+    } else {
+        let sans = family.as_deref().map_or(Family::SansSerif, Family::Name);
+        Attrs::new().family(sans).weight(Weight::LIGHT)
+    };
+    let metrics = Metrics::new(BASE_FONT_PX, BASE_FONT_PX * 1.25);
+    let mut buf = Buffer::new(&mut atlas.font_system, metrics);
+    buf.set_size(&mut atlas.font_system, None, None);
+    buf.set_text(&mut atlas.font_system, text, &attrs, Shaping::Advanced);
+    buf.shape_until_scroll(&mut atlas.font_system, false);
+    buf
+}
+
 /// Dual-channel glyph cell cache + measurement matching `gn`.
 pub struct MetaphorGlyphCache {
     advances: HashMap<String, f32>,
@@ -269,32 +208,7 @@ impl MetaphorGlyphCache {
         if let Some(&adv) = self.advances.get(&cache_key) {
             return adv;
         }
-        let fam_owned = match atlas.family_for(ch, is_note) {
-            cosmic_text::Family::Name(s) => Some(s.to_string()),
-            _ => None,
-        };
-        let fam = match fam_owned.as_deref() {
-            Some(s) => cosmic_text::Family::Name(s),
-            None if is_note => cosmic_text::Family::Serif,
-            None => cosmic_text::Family::SansSerif,
-        };
-        let metrics = Metrics::new(BASE_FONT_PX, BASE_FONT_PX * 1.25);
-        let mut buf = Buffer::new(&mut atlas.font_system, metrics);
-        buf.set_size(
-            &mut atlas.font_system,
-            Some(BASE_FONT_PX * 4.0),
-            Some(BASE_FONT_PX * 2.0),
-        );
-        let weight = if is_note {
-            Weight::NORMAL
-        } else if is_cjk_char_box(ch) {
-            Weight::NORMAL
-        } else {
-            Weight::BOLD
-        };
-        let attrs = Attrs::new().family(fam).weight(weight);
-        buf.set_text(&mut atlas.font_system, ch, &attrs, Shaping::Advanced);
-        buf.shape_until_scroll(&mut atlas.font_system, false);
+        let buf = glyph_buffer(atlas, ch, is_note);
 
         let mut adv_px = 0.0_f32;
         if let Some(run) = buf.layout_runs().next() {
@@ -327,36 +241,14 @@ impl MetaphorGlyphCache {
         let mut wide = vec![0.0_f32; ATLAS_CELL_PX * ATLAS_CELL_PX];
         let mut scratch = vec![0.0_f32; ATLAS_CELL_PX * ATLAS_CELL_PX];
 
-        let fam_owned = match atlas.family_for(text, is_note) {
-            cosmic_text::Family::Name(s) => Some(s.to_string()),
-            _ => None,
-        };
-        let fam = match fam_owned.as_deref() {
-            Some(s) => cosmic_text::Family::Name(s),
-            None if is_note => cosmic_text::Family::Serif,
-            None => cosmic_text::Family::SansSerif,
-        };
-        let metrics = Metrics::new(BASE_FONT_PX, BASE_FONT_PX * 1.25);
-        let mut buf = Buffer::new(&mut atlas.font_system, metrics);
-        buf.set_size(
-            &mut atlas.font_system,
-            Some(ATLAS_CELL_PX as f32 * 2.0),
-            Some(ATLAS_CELL_PX as f32 * 2.0),
-        );
-        let weight = if is_note || is_cjk {
-            Weight::NORMAL
-        } else {
-            Weight::BOLD
-        };
-        let attrs = Attrs::new().family(fam).weight(weight);
-        buf.set_text(&mut atlas.font_system, text, &attrs, Shaping::Advanced);
-        buf.shape_until_scroll(&mut atlas.font_system, false);
+        let buf = glyph_buffer(atlas, text, is_note);
 
         if let Some(run) = buf.layout_runs().next() {
             let line_w: f32 = run.glyphs.iter().map(|g| g.w).sum();
             let start_x = (ATLAS_CELL_PX as f32 - line_w) * 0.5;
             for g in run.glyphs {
-                let phys = g.physical((start_x, BASELINE_Y), 1.0);
+                // physical() truncates the y coordinate. Canvas snaps the baseline to the nearest pixel.
+                let phys = g.physical((start_x, BASELINE_Y.round()), 1.0);
                 if let Some(img) = atlas.swash_cache.get_image_uncached(&mut atlas.font_system, phys.cache_key) {
                     let gw = img.placement.width as i32;
                     let gh = img.placement.height as i32;
@@ -607,7 +499,7 @@ pub fn build_typography_layout(
             wb.t0 = wb.t0.min(c.t0);
             wb.t1 = wb.t1.max(c.t1);
             let seed = rng.next_f32();
-            cam_glyphs.push(GlyphCameraTarget { x, y, size, t0: c.t0 });
+            cam_glyphs.push(GlyphCameraTarget { x, y, size, t0: c.t0, word: words.len() });
             glyphs.push(PlacedGlyph {
                 key: c.ch,
                 x,

@@ -36,11 +36,14 @@ def latest(parent, pattern):
 
 
 def executable(value):
-    # Resolve against the caller's directory before starting Cargo in rust/.
+    # Keep the Windows path returned by `which`. Cargo is commonly a rustup
+    # shim there, and Path.resolve() follows that shim to rustup.exe. The
+    # package command must invoke the shim as `cargo`, so only canonicalize
+    # paths on platforms where doing so does not change the executable name.
     path = shutil.which(str(value))
     if not path:
         raise ValueError(f"executable not found: {value}")
-    return str(Path(path).resolve())
+    return os.path.abspath(path) if os.name == "nt" else str(Path(path).resolve())
 
 
 def sdk_root(env):

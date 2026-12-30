@@ -10,11 +10,21 @@ pub(in crate::nebbia_upstream) struct RgbaBuf {
 
 impl RgbaBuf {
     pub fn new(width: u32, height: u32) -> Self {
-        Self { width, height, data: vec![0; (width * height * 4) as usize] }
+        Self {
+            width,
+            height,
+            data: vec![0; (width * height * 4) as usize],
+        }
     }
-    pub fn width(&self) -> u32 { self.width }
-    pub fn height(&self) -> u32 { self.height }
-    pub fn as_raw(&self) -> &[u8] { &self.data }
+    pub fn width(&self) -> u32 {
+        self.width
+    }
+    pub fn height(&self) -> u32 {
+        self.height
+    }
+    pub fn as_raw(&self) -> &[u8] {
+        &self.data
+    }
     pub fn chunks_exact_mut_4(&mut self) -> std::slice::ChunksExactMut<'_, u8> {
         self.data.chunks_exact_mut(4)
     }
@@ -39,7 +49,16 @@ impl RgbaBuf {
                         }
                     }
                 }
-                out.set(nx, ny, [(sum[0] / 4) as u8, (sum[1] / 4) as u8, (sum[2] / 4) as u8, (sum[3] / 4) as u8]);
+                out.set(
+                    nx,
+                    ny,
+                    [
+                        (sum[0] / 4) as u8,
+                        (sum[1] / 4) as u8,
+                        (sum[2] / 4) as u8,
+                        (sum[3] / 4) as u8,
+                    ],
+                );
             }
         }
         out
@@ -143,7 +162,11 @@ fn branches(rng: &mut Rng, length: f32) -> Vec<Branch> {
                 at,
                 length: random(rng, 0.1, 0.3) * (1.0 - at),
                 angle: random(rng, 0.85, 1.2),
-                side: if chance(rng, 0.25) { if chance(rng, 0.5) { 1 } else { -1 } } else { 0 },
+                side: if chance(rng, 0.25) {
+                    if chance(rng, 0.5) { 1 } else { -1 }
+                } else {
+                    0
+                },
             });
         }
         at += random(rng, 0.14, 0.28);
@@ -152,7 +175,11 @@ fn branches(rng: &mut Rng, length: f32) -> Vec<Branch> {
 }
 
 fn shape(rng: &mut Rng, row: usize) -> Shape {
-    let mut shape = Shape { discs: Vec::new(), arms: Vec::new(), specks: Vec::new() };
+    let mut shape = Shape {
+        discs: Vec::new(),
+        arms: Vec::new(),
+        specks: Vec::new(),
+    };
     let width = random(rng, 0.13, 0.18);
     if row >= 12 {
         shape.discs.push(Disc {
@@ -182,14 +209,24 @@ fn shape(rng: &mut Rng, row: usize) -> Shape {
     } else if row < 7 {
         let (mut x, mut y, mut angle) = (0.0, 0.0, rng.unit() * std::f32::consts::TAU);
         for _ in 0..count(rng, 7, 10) {
-            shape.discs.push(Disc { x, y, radius: random(rng, 0.1, 0.22), alpha: random(rng, 0.6, 0.95) });
+            shape.discs.push(Disc {
+                x,
+                y,
+                radius: random(rng, 0.1, 0.22),
+                alpha: random(rng, 0.6, 0.95),
+            });
             angle += random(rng, -1.6, 1.6);
             let step = random(rng, 0.07, 0.15);
             x = (x + angle.cos() * step).clamp(-0.42, 0.42);
             y = (y + angle.sin() * step).clamp(-0.42, 0.42);
         }
     } else {
-        shape.discs.push(Disc { x: 0.0, y: 0.0, radius: random(rng, 0.1, 0.22), alpha: 0.9 });
+        shape.discs.push(Disc {
+            x: 0.0,
+            y: 0.0,
+            radius: random(rng, 0.1, 0.22),
+            alpha: 0.9,
+        });
         let base = random(rng, 0.7, 1.0);
         let mut chipped = [false; 6];
         if chance(rng, 0.5) {
@@ -202,7 +239,8 @@ fn shape(rng: &mut Rng, row: usize) -> Shape {
             if chipped && chance(rng, 0.4) {
                 continue;
             }
-            let length = base * random(rng, 0.86, 1.0) * if chipped { random(rng, 0.3, 0.6) } else { 1.0 };
+            let length =
+                base * random(rng, 0.86, 1.0) * if chipped { random(rng, 0.3, 0.6) } else { 1.0 };
             shape.arms.push(Arm {
                 angle: index as f32 * std::f32::consts::TAU / 6.0 + random(rng, -0.05, 0.05),
                 length,
@@ -232,7 +270,11 @@ fn shape(rng: &mut Rng, row: usize) -> Shape {
             let disc = &shape.discs[count(rng, 0, shape.discs.len())];
             let angle = rng.unit() * std::f32::consts::TAU;
             let distance = rng.unit() * disc.radius;
-            [disc.x + angle.cos() * distance, disc.y + angle.sin() * distance, random(rng, 0.03, 0.07)]
+            [
+                disc.x + angle.cos() * distance,
+                disc.y + angle.sin() * distance,
+                random(rng, 0.03, 0.07),
+            ]
         };
         shape.specks.push(speck);
     }
@@ -245,26 +287,45 @@ fn density(shape: &Shape) -> Vec<f32> {
         for y in 0..SIDE {
             for x in 0..SIDE {
                 let at = (y * SIDE + x) as usize;
-                let a = alpha(x as f32 + 0.5 - SIDE as f32 / 2.0, y as f32 + 0.5 - SIDE as f32 / 2.0).clamp(0.0, 1.0);
+                let a = alpha(
+                    x as f32 + 0.5 - SIDE as f32 / 2.0,
+                    y as f32 + 0.5 - SIDE as f32 / 2.0,
+                )
+                .clamp(0.0, 1.0);
                 pixels[at] = a + pixels[at] * (1.0 - a);
             }
         }
     };
     for disc in &shape.discs {
         over(&|x, y| {
-            let distance = (x - disc.x * RADIUS).hypot(y - disc.y * RADIUS) / (disc.radius * RADIUS);
-            disc.alpha * if distance <= 0.6 { 1.0 - distance * (0.4 / 0.6) } else { ((1.0 - distance) * 1.5).max(0.0) }
+            let distance =
+                (x - disc.x * RADIUS).hypot(y - disc.y * RADIUS) / (disc.radius * RADIUS);
+            disc.alpha
+                * if distance <= 0.6 {
+                    1.0 - distance * (0.4 / 0.6)
+                } else {
+                    ((1.0 - distance) * 1.5).max(0.0)
+                }
         });
     }
     for arm in &shape.arms {
         let (sin, cos) = arm.angle.sin_cos();
         let mut segment = |a: [f32; 2], b: [f32; 2], width: f32, alpha: f32| {
-            let transform = |p: [f32; 2]| [RADIUS * (p[0] * cos - p[1] * sin), RADIUS * (p[0] * sin + p[1] * cos)];
+            let transform = |p: [f32; 2]| {
+                [
+                    RADIUS * (p[0] * cos - p[1] * sin),
+                    RADIUS * (p[0] * sin + p[1] * cos),
+                ]
+            };
             let (a, b) = (transform(a), transform(b));
             over(&|x, y| {
                 alpha
                     * (width * RADIUS * 0.5 + 0.5
-                        - super::super::condensation::distance(x, y, &[a[0], a[1], b[0], b[1], width]))
+                        - super::super::condensation::distance(
+                            x,
+                            y,
+                            &[a[0], a[1], b[0], b[1], width],
+                        ))
                     .clamp(0.0, 1.0)
             });
         };
@@ -276,7 +337,10 @@ fn density(shape: &Shape) -> Vec<f32> {
                 }
                 segment(
                     [branch.at, 0.0],
-                    [branch.at + branch.angle.cos() * branch.length, side as f32 * branch.angle.sin() * branch.length],
+                    [
+                        branch.at + branch.angle.cos() * branch.length,
+                        side as f32 * branch.angle.sin() * branch.length,
+                    ],
                     arm.width * 0.75,
                     0.42,
                 );
@@ -285,7 +349,8 @@ fn density(shape: &Shape) -> Vec<f32> {
     }
     for speck in &shape.specks {
         over(&|x, y| {
-            0.95 * (speck[2] * RADIUS + 0.5 - (x - speck[0] * RADIUS).hypot(y - speck[1] * RADIUS)).clamp(0.0, 1.0)
+            0.95 * (speck[2] * RADIUS + 0.5 - (x - speck[0] * RADIUS).hypot(y - speck[1] * RADIUS))
+                .clamp(0.0, 1.0)
         });
     }
     pixels
@@ -298,20 +363,34 @@ fn smooth(a: f32, b: f32, value: f32) -> f32 {
 
 pub(in crate::nebbia_upstream) fn build() -> Atlas {
     let mut rng = Rng(5173);
-    let mut atlas = Atlas { image: RgbaBuf::new(SIDE * STAGES, SIDE * ROWS), lumps: Vec::new() };
+    let mut atlas = Atlas {
+        image: RgbaBuf::new(SIDE * STAGES, SIDE * ROWS),
+        lumps: Vec::new(),
+    };
     for row in 0..ROWS {
         let mut shape = shape(&mut rng, row as usize);
         let density = density(&shape);
         let solid = blur_gray(&density, SIDE, SIDE, 0.35);
         let soft = blur_gray(&density, SIDE, SIDE, 2.0);
-        shape.discs.sort_by(|left, right| right.radius.total_cmp(&left.radius));
-        let sum: f32 = shape.discs.iter().take(3).map(|disc| disc.radius * disc.radius).sum();
+        shape
+            .discs
+            .sort_by(|left, right| right.radius.total_cmp(&left.radius));
+        let sum: f32 = shape
+            .discs
+            .iter()
+            .take(3)
+            .map(|disc| disc.radius * disc.radius)
+            .sum();
         atlas.lumps.push(
             shape
                 .discs
                 .iter()
                 .take(3)
-                .map(|disc| Lump { x: disc.x, y: disc.y, weight: disc.radius * disc.radius / sum })
+                .map(|disc| Lump {
+                    x: disc.x,
+                    y: disc.y,
+                    weight: disc.radius * disc.radius / sum,
+                })
                 .collect(),
         );
         for stage in 0..STAGES {
@@ -340,12 +419,16 @@ pub(in crate::nebbia_upstream) fn build() -> Atlas {
                     let spec = smooth(0.8, 1.0, d) * (1.0 - melt);
                     let alpha = top + halo * (1.0 - top);
                     let mut rgba = [0; 4];
-                    for (channel, ((snow, wet_color), dark)) in
-                        [228.0, 236.0, 250.0].into_iter().zip([196.0, 212.0, 236.0]).zip([16.0, 20.0, 30.0]).enumerate()
+                    for (channel, ((snow, wet_color), dark)) in [228.0, 236.0, 250.0]
+                        .into_iter()
+                        .zip([196.0, 212.0, 236.0])
+                        .zip([16.0, 20.0, 30.0])
+                        .enumerate()
                     {
                         let snow = snow + (255.0 - snow) * spec;
-                        rgba[channel] =
-                            ((snow * ice + wet_color * wet + dark * halo * (1.0 - top)) / alpha).round() as u8;
+                        rgba[channel] = ((snow * ice + wet_color * wet + dark * halo * (1.0 - top))
+                            / alpha)
+                            .round() as u8;
                     }
                     rgba[3] = (alpha * 255.0).round() as u8;
                     atlas.image.set(stage * SIDE + x, row * SIDE + y, rgba);

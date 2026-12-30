@@ -80,6 +80,7 @@ impl Targets {
 
 pub struct SonnetGpu {
     prim_pipe: wgpu::RenderPipeline,
+    overlay_pipe: wgpu::RenderPipeline,
     prim_bgl: wgpu::BindGroupLayout,
     prim_ubuf: wgpu::Buffer,
     inst_buf: wgpu::Buffer,
@@ -158,7 +159,7 @@ impl SonnetGpu {
             wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x4, offset: 32, shader_location: 3 },
             wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x4, offset: 48, shader_location: 4 },
         ];
-        let prim_pipe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        let primitive_pipeline = |format| device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("sonnet-prim-pipe"),
             layout: Some(&prim_pl),
             vertex: wgpu::VertexState {
@@ -175,7 +176,7 @@ impl SonnetGpu {
                 module: &prim_shader,
                 entry_point: Some("fs_main"),
                 targets: &[Some(wgpu::ColorTargetState {
-                    format: wgpu::TextureFormat::Rgba16Float,
+                    format,
                     blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
@@ -188,6 +189,8 @@ impl SonnetGpu {
             cache: None,
         });
 
+        let prim_pipe = primitive_pipeline(wgpu::TextureFormat::Rgba16Float);
+        let overlay_pipe = primitive_pipeline(swap_format);
         let prim_ubuf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("sonnet-prim-ubuf"),
             contents: bytemuck::bytes_of(&PrimUniforms { viewport: [1280.0, 720.0], _pad: [0.0; 2] }),
@@ -380,6 +383,7 @@ impl SonnetGpu {
 
         Self {
             prim_pipe,
+            overlay_pipe,
             prim_bgl,
             prim_ubuf,
             inst_buf,
@@ -409,6 +413,7 @@ impl SonnetGpu {
         height: u32,
         logical_viewport: [f32; 2],
         instances: &[PrimInstance],
+        overlay_start: usize,
         post: PostUniforms,
     ) {
         let need_alloc = self.targets.as_ref().is_none_or(|t| t.width != width || t.height != height);
@@ -458,11 +463,11 @@ impl SonnetGpu {
                 timestamp_writes: None,
                 occlusion_query_set: None,
             });
-            if !instances.is_empty() {
+            if overlay_start > 0 {
                 pass.set_pipeline(&self.prim_pipe);
                 pass.set_bind_group(0, &prim_bg, &[]);
                 pass.set_vertex_buffer(0, self.inst_buf.slice(..));
-                pass.draw(0..6, 0..instances.len() as u32);
+                pass.draw(0..6, 0..overlay_start as u32);
             }
         }
 
@@ -567,6 +572,14 @@ impl SonnetGpu {
             pass.set_pipeline(&self.post_pipe);
             pass.set_bind_group(0, &post_bg, &[]);
             pass.draw(0..3, 0..1);
+            // The credits and outer frame are siblings of the lyric scene.
+            // Draw directly on the composite, without lyric blur or fading.
+            if overlay_start < instances.len() {
+                pass.set_pipeline(&self.overlay_pipe);
+                pass.set_bind_group(0, &prim_bg, &[]);
+                pass.set_vertex_buffer(0, self.inst_buf.slice(..));
+                pass.draw(0..6, overlay_start as u32..instances.len() as u32);
+            }
         }
     }
 }

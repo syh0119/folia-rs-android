@@ -16,6 +16,9 @@ var cover_tex: texture_2d<f32>;
 @group(0) @binding(2)
 var cover_samp: sampler;
 
+@group(0) @binding(3)
+var builtin_tex: texture_2d<f32>;
+
 struct BubbleInstIn {
     @location(0) rect: vec4<f32>,         // x, y (top-left phys), width, height
     @location(1) fill_col: vec4<f32>,     // rgba (sRGB)
@@ -214,6 +217,15 @@ fn fs_avatar(in_v: AvatarVertOut) -> @location(0) vec4<f32> {
         discard;
     }
     let dpr = max(cap_u.screen_info.z, 1.0);
+    // Stickers share the quad and sampler but preserve the PNG silhouette.
+    if (in_v.flags.w > 0.5) {
+        if (any(in_v.uv01 < vec2<f32>(0.0)) || any(in_v.uv01 > vec2<f32>(1.0))) {
+            discard;
+        }
+        let pic = textureSampleLevel(builtin_tex, cover_samp, in_v.uv, 0.0);
+        let rgb = select(pic.rgb, srgb_to_linear_vec3(pic.rgb), cap_u.screen_info.w > 0.5);
+        return vec4<f32>(rgb, 1.0) * (pic.a * op);
+    }
     let dist = length(in_v.local_pos) - in_v.radius;
     let dist_sh = length(in_v.local_pos - vec2<f32>(0.0, 4.0 * dpr)) - in_v.radius;
     let shadow_alpha = in_v.flags.z * exp(-max(dist_sh, 0.0) / (7.0 * dpr)) * step(0.0, dist);
@@ -223,7 +235,9 @@ fn fs_avatar(in_v: AvatarVertOut) -> @location(0) vec4<f32> {
     }
 
     var fill_rgb: vec3<f32>;
-    if (in_v.flags.x > 0.5) {
+    if (in_v.flags.x > 1.5) {
+        fill_rgb = textureSampleLevel(builtin_tex, cover_samp, in_v.uv, 0.0).rgb;
+    } else if (in_v.flags.x > 0.5) {
         fill_rgb = textureSampleLevel(cover_tex, cover_samp, clamp(in_v.uv, vec2<f32>(0.0), vec3<f32>(1.0).xy), 0.0).rgb;
     } else {
         // 135deg gradient(primaryColor -> accentColor) inside 3x3 crop window

@@ -139,17 +139,27 @@ impl Water {
             .filter(|drop| !drop.dead)
     }
     fn cell(&self, x: f32, y: f32) -> usize {
-        let x = (x / self.cell_size).floor().clamp(0.0, (self.grid[0] - 1) as f32) as usize;
-        let y = (y / self.cell_size).floor().clamp(0.0, (self.grid[1] - 1) as f32) as usize;
+        let x = (x / self.cell_size)
+            .floor()
+            .clamp(0.0, (self.grid[0] - 1) as f32) as usize;
+        let y = (y / self.cell_size)
+            .floor()
+            .clamp(0.0, (self.grid[1] - 1) as f32) as usize;
         x + y * self.grid[0]
     }
 
     pub fn spawn(&mut self, x: f32, y: f32, size: f32, density: f32, spread: f32) -> Id {
         let index = self.free.pop().unwrap_or_else(|| {
-            self.slots.push(Slot { generation: 0, drop: None });
+            self.slots.push(Slot {
+                generation: 0,
+                drop: None,
+            });
             self.slots.len() - 1
         });
-        let id = Id { index, generation: self.slots[index].generation };
+        let id = Id {
+            index,
+            generation: self.slots[index].generation,
+        };
         let drop = Drop {
             x,
             y,
@@ -203,7 +213,10 @@ impl Water {
     }
 
     pub fn grew(&mut self, id: Id) {
-        if self.get(id).is_some_and(|drop| drop.mass > drop.woke_mass * 1.05) {
+        if self
+            .get(id)
+            .is_some_and(|drop| drop.mass > drop.woke_mass * 1.05)
+        {
             self.wake(id);
         }
     }
@@ -221,7 +234,9 @@ impl Water {
         let spread = 0.01_f32.powf(dt);
         let mut active = std::mem::take(&mut self.active);
         for id in &active {
-            let Some(mut drop) = self.get(*id).copied() else { continue };
+            let Some(mut drop) = self.get(*id).copied() else {
+                continue;
+            };
             self.move_drop(*id, &mut drop, dt, spread);
             let cell = self.cell(drop.x, drop.y);
             if cell != drop.cell {
@@ -233,7 +248,9 @@ impl Water {
         }
         self.collide();
         active.retain(|id| {
-            let Some(drop) = self.slots[id.index].drop else { return false };
+            let Some(drop) = self.slots[id.index].drop else {
+                return false;
+            };
             if !drop.dead {
                 return true;
             }
@@ -246,14 +263,25 @@ impl Water {
         });
         active.append(&mut self.active);
         self.active = active;
-        self.specks = self.active.iter().filter_map(|id| self.get(*id)).filter(|drop| drop.speck).count();
-        self.frozen =
-            self.active.iter().filter_map(|id| self.get(*id)).filter(|drop| !drop.speck && drop.ice > 0.0).count();
+        self.specks = self
+            .active
+            .iter()
+            .filter_map(|id| self.get(*id))
+            .filter(|drop| drop.speck)
+            .count();
+        self.frozen = self
+            .active
+            .iter()
+            .filter_map(|id| self.get(*id))
+            .filter(|drop| !drop.speck && drop.ice > 0.0)
+            .count();
     }
 
     fn move_drop(&mut self, id: Id, drop: &mut Drop, dt: f32, spread: f32) {
         drop.mass = drop.mass.min(self.cap(drop));
-        drop.mass -= (2.6 * self.k * drop.mass.max(0.0).sqrt() + drop.mass / 150.0) * dt * (1.0 - 0.85 * drop.ice);
+        drop.mass -= (2.6 * self.k * drop.mass.max(0.0).sqrt() + drop.mass / 150.0)
+            * dt
+            * (1.0 - 0.85 * drop.ice);
         if drop.mass <= 0.0 {
             drop.dead = true;
             return;
@@ -277,7 +305,8 @@ impl Water {
         }
         if self.time >= drop.next_motion {
             drop.next_motion = self.time + f64::from(self.random(0.1, 0.4));
-            drop.resist = self.random.unit() * 2400.0 * self.k * 70.0_f32.powi(2) * self.k.powi(2) * 4.0;
+            drop.resist =
+                self.random.unit() * 2400.0 * self.k * 70.0_f32.powi(2) * self.k.powi(2) * 4.0;
             drop.shift = self.random.unit() * self.random(0.0, 0.1);
             if drop.mass < 1600.0 * self.k * self.k {
                 drop.resist = drop.resist.max(4800.0 * self.k * drop.mass);
@@ -287,7 +316,9 @@ impl Water {
         drop.vx = drop.vy * drop.shift;
         drop.x += drop.vx * dt;
         drop.y += drop.vy * dt;
-        drop.sy = drop.sy.max(0.6 * (drop.vy * 0.005).atan() / std::f32::consts::PI);
+        drop.sy = drop
+            .sy
+            .max(0.6 * (drop.vy * 0.005).atan() / std::f32::consts::PI);
         if drop.y > self.size[1] + 100.0 {
             drop.dead = true;
             return;
@@ -348,7 +379,8 @@ impl Water {
             drop.ice_duration = (3.0 * scale).max(1.0);
         }
         if drop.ice < 1.0 {
-            drop.mass = (drop.mass * 0.75_f32.powf(2.0 * dt / drop.ice_duration)).min(self.cap(drop));
+            drop.mass =
+                (drop.mass * 0.75_f32.powf(2.0 * dt / drop.ice_duration)).min(self.cap(drop));
         }
         drop.ice = (drop.ice + dt / drop.ice_duration).min(1.0);
         if drop.ice < 0.3 {
@@ -368,9 +400,12 @@ impl Water {
         drop.slid += drop.vy * dt;
         let over = drop.width() / (4.0 * self.k) - 7.5;
         let amplitude = 0.35 * (over / 6.0).clamp(0.0, 1.0);
-        drop.tilt +=
-            (amplitude * (drop.slid / (14.0 * self.k) + drop.rotation * 3.0).sin() - drop.tilt) * (dt * 3.0).min(1.0);
-        if (drop.x - drop.woke_x).abs() + (drop.y - drop.woke_y).abs() > self.k || drop.mass > drop.woke_mass * 1.05 {
+        drop.tilt += (amplitude * (drop.slid / (14.0 * self.k) + drop.rotation * 3.0).sin()
+            - drop.tilt)
+            * (dt * 3.0).min(1.0);
+        if (drop.x - drop.woke_x).abs() + (drop.y - drop.woke_y).abs() > self.k
+            || drop.mass > drop.woke_mass * 1.05
+        {
             self.wake_copy(id, drop);
         }
         if (drop.x - drop.trail_x).hypot(drop.y - drop.trail_y) > drop.next_trail
@@ -397,7 +432,9 @@ impl Water {
     fn collide(&mut self) {
         let mut woken = std::mem::take(&mut self.woken);
         for id in &woken {
-            let Some(drop) = self.get_mut(*id) else { continue };
+            let Some(drop) = self.get_mut(*id) else {
+                continue;
+            };
             drop.awake = false;
             let drop = *drop;
             let cx = (drop.x / self.cell_size).floor() as i32;
@@ -407,7 +444,9 @@ impl Water {
                     let cell = x as usize + y as usize * self.grid[0];
                     for index in 0..self.cells[cell].len() {
                         let other_id = self.cells[cell][index];
-                        let (Some(drop), Some(other)) = (self.get(*id).copied(), self.get(other_id).copied()) else {
+                        let (Some(drop), Some(other)) =
+                            (self.get(*id).copied(), self.get(other_id).copied())
+                        else {
                             continue;
                         };
                         if other_id == *id
@@ -417,7 +456,8 @@ impl Water {
                         {
                             continue;
                         }
-                        if (drop.x - other.x).hypot(drop.y - other.y) >= drop.merge_distance() + other.merge_distance()
+                        if (drop.x - other.x).hypot(drop.y - other.y)
+                            >= drop.merge_distance() + other.merge_distance()
                         {
                             continue;
                         }
@@ -430,8 +470,11 @@ impl Water {
                         big.vx = (big.vx * big.mass + small.vx * small.mass) / mass;
                         big.vy = (big.vy * big.mass + small.vy * small.mass) / mass;
                         big.density = (big.density * big.mass + small.density * small.mass) / mass;
-                        big.ice =
-                            if big.ice > 0.0 { (big.ice * big.mass + small.ice * small.mass) / mass } else { 0.0 };
+                        big.ice = if big.ice > 0.0 {
+                            (big.ice * big.mass + small.ice * small.mass) / mass
+                        } else {
+                            0.0
+                        };
                         if big.ice < 0.001 {
                             big.ice = 0.0;
                         }
@@ -455,7 +498,9 @@ impl Water {
         for gy in cy.saturating_sub(1)..=(cy + 1).min(self.grid[1] - 1) {
             for gx in cx.saturating_sub(1)..=(cx + 1).min(self.grid[0] - 1) {
                 for id in &self.cells[gx + gy * self.grid[0]] {
-                    if self.get(*id).is_some_and(|drop| (drop.x - x).hypot(drop.y - y) < drop.width() * 0.25 + extra) {
+                    if self.get(*id).is_some_and(|drop| {
+                        (drop.x - x).hypot(drop.y - y) < drop.width() * 0.25 + extra
+                    }) {
                         return Some(*id);
                     }
                 }
@@ -476,7 +521,8 @@ impl Water {
                     for index in 0..self.cells[cell].len() {
                         let id = self.cells[cell][index];
                         if self.get(id).is_some_and(|drop| {
-                            distance(drop.x, drop.y, segment) < width * 0.5 + pad + drop.width() * 0.25
+                            distance(drop.x, drop.y, segment)
+                                < width * 0.5 + pad + drop.width() * 0.25
                         }) {
                             self.kill(id);
                         }
@@ -489,7 +535,12 @@ impl Water {
     fn trace(&mut self, held: Option<usize>, x: f32, y: f32, width: f32) -> usize {
         let index = held.unwrap_or_else(|| {
             let index = self.free_traces.pop().unwrap_or_else(|| {
-                self.traces.push(Trace { active: false, points: Vec::new(), width, end: None });
+                self.traces.push(Trace {
+                    active: false,
+                    points: Vec::new(),
+                    width,
+                    end: None,
+                });
                 self.traces.len() - 1
             });
             let trace = &mut self.traces[index];
@@ -502,7 +553,11 @@ impl Water {
         });
         let trace = &mut self.traces[index];
         trace.width = (trace.width * 0.98).max(width);
-        if trace.points.last().is_some_and(|point| (x - point[0]).hypot(y - point[1]) > 3.0) {
+        if trace
+            .points
+            .last()
+            .is_some_and(|point| (x - point[0]).hypot(y - point[1]) > 3.0)
+        {
             trace.points.push([x, y]);
         }
         index
@@ -529,7 +584,14 @@ impl Water {
             if width < 2.0 {
                 continue;
             }
-            drops.push([drop.x, drop.y, width * 2.0, drop.height() * 2.0, width / 50.0, 1.0]);
+            drops.push([
+                drop.x,
+                drop.y,
+                width * 2.0,
+                drop.height() * 2.0,
+                width / 50.0,
+                1.0,
+            ]);
             if drop.ice > 0.0 {
                 let radius = width * 0.25;
                 flakes.push([
@@ -553,7 +615,9 @@ impl Water {
                 continue;
             }
             let opacity = trace.end.map_or(1.0, |end| {
-                1.0 - super::super::smooth((self.time - end - f64::from(hold) * 0.5) / (f64::from(refog) * 0.6)) as f32
+                1.0 - super::super::smooth(
+                    (self.time - end - f64::from(hold) * 0.5) / (f64::from(refog) * 0.6),
+                ) as f32
             });
             if opacity <= 0.002 {
                 trace.active = false;
@@ -561,7 +625,14 @@ impl Water {
                 continue;
             }
             for points in trace.points.windows(2) {
-                fog.push([points[0][0], points[0][1], points[1][0], points[1][1], trace.width, opacity * 0.5]);
+                fog.push([
+                    points[0][0],
+                    points[0][1],
+                    points[1][0],
+                    points[1][1],
+                    trace.width,
+                    opacity * 0.5,
+                ]);
             }
         }
     }

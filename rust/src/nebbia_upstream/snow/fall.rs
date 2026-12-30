@@ -23,8 +23,22 @@ struct Layer {
     sway: [f32; 2],
 }
 const LAYERS: [Layer; 2] = [
-    Layer { count: 240.0, radius: [0.9, 1.7], speed: [45.0, 75.0], alpha: 0.3, focus: 0.2, sway: [1.0, 3.0] },
-    Layer { count: 70.0, radius: [2.0, 3.2], speed: [95.0, 140.0], alpha: 0.5, focus: 0.55, sway: [2.0, 5.0] },
+    Layer {
+        count: 240.0,
+        radius: [0.9, 1.7],
+        speed: [45.0, 75.0],
+        alpha: 0.3,
+        focus: 0.2,
+        sway: [1.0, 3.0],
+    },
+    Layer {
+        count: 70.0,
+        radius: [2.0, 3.2],
+        speed: [95.0, 140.0],
+        alpha: 0.5,
+        focus: 0.55,
+        sway: [2.0, 5.0],
+    },
 ];
 
 pub(super) fn slope(wind: f32) -> f32 {
@@ -42,7 +56,11 @@ pub(super) struct Fall {
 
 impl Fall {
     pub fn new(size: [f32; 2]) -> Self {
-        Self { layers: [Vec::new(), Vec::new()], size, random: Rng(12819) }
+        Self {
+            layers: [Vec::new(), Vec::new()],
+            size,
+            random: Rng(12819),
+        }
     }
 
     pub fn resize(&mut self, size: [f32; 2]) {

@@ -4,7 +4,7 @@
 
 use std::f32::consts::FRAC_PI_2;
 
-use crate::lyrics::{LyricSong, LyricLine, ParagraphMood};
+use crate::lyrics::LyricSong;
 
 use super::hash::{hash_mix, hash_str, seeded_f32};
 
@@ -22,15 +22,7 @@ pub enum TextAlign {
     Right,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum ParagraphKind {
-    Chorus,
-    Break,
-    Outro,
-    Breath,
-    Lift,
-    Verse,
-}
+pub use folia_lyrics::ParagraphKind;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum TransitionKind {
@@ -126,8 +118,6 @@ pub struct ProgramLine {
     pub end_time: f32,
     pub render_end_time: f32,
     pub full_text: String,
-    pub is_chorus: bool,
-    pub mood: ParagraphMood,
     pub segments: Vec<ProgramSegment>,
 }
 
@@ -375,13 +365,6 @@ fn is_han(s: &str) -> bool {
     }
 }
 
-fn is_cjk_char(c: char) -> bool {
-    ('\u{4e00}'..='\u{9fff}').contains(&c)
-        || ('\u{3040}'..='\u{30ff}').contains(&c)
-        || ('\u{3400}'..='\u{4dbf}').contains(&c)
-        || ('\u{ac00}'..='\u{d7af}').contains(&c)
-}
-
 fn is_punct_or_space(s: &str) -> bool {
     s.chars().all(|c| {
         c.is_whitespace()
@@ -393,224 +376,20 @@ fn is_punct_or_space(s: &str) -> bool {
     })
 }
 
-fn build_segments(line: &LyricLine) -> Vec<ProgramSegment> {
-    let mut flat_chars: Vec<(String, f32, f32, bool)> = Vec::new();
-    for seg in &line.segments {
-        if !seg.chars.is_empty() {
-            for ch in &seg.chars {
-                flat_chars.push((
-                    ch.ch.clone(),
-                    ch.start,
-                    ch.end.max(ch.start + 0.05),
-                    seg.is_keyword,
-                ));
-            }
-        } else {
-            let cs: Vec<char> = seg.text.chars().collect();
-            let n = cs.len().max(1) as f32;
-            let dur = (seg.end - seg.start).max(0.12);
-            for (i, c) in cs.into_iter().enumerate() {
-                flat_chars.push((
-                    c.to_string(),
-                    seg.start + dur * (i as f32 / n),
-                    seg.start + dur * ((i + 1) as f32 / n),
-                    seg.is_keyword,
-                ));
-            }
-        }
-    }
-    if flat_chars.is_empty() && !line.full_text.trim().is_empty() {
-        let cs: Vec<char> = line.full_text.trim().chars().collect();
-        let n = cs.len().max(1) as f32;
-        let dur = (line.end - line.start).max(0.2);
-        for (i, c) in cs.into_iter().enumerate() {
-            flat_chars.push((
-                c.to_string(),
-                line.start + dur * (i as f32 / n),
-                line.start + dur * ((i + 1) as f32 / n),
-                false,
-            ));
-        }
-    }
-
-    let mut segs: Vec<ProgramSegment> = Vec::new();
-    let mut offset = 0usize;
-    let mut i = 0usize;
-    while i < flat_chars.len() {
-        let (ref ch_s, st, en, kw) = flat_chars[i];
-        let c = ch_s.chars().next().unwrap_or(' ');
-        if c.is_whitespace() {
-            let len = ch_s.len();
-            segs.push(ProgramSegment {
-                text: ch_s.clone(),
-                start_offset: offset,
-                end_offset: offset + len,
-                start_time: st,
-                end_time: en,
-                is_word_like: false,
-                is_keyword: false,
-                graphemes: vec![(ch_s.clone(), st, en)],
-            });
-            offset += len;
-            i += 1;
-            continue;
-        }
-        if is_cjk_char(c) {
-            let len = ch_s.len();
-            segs.push(ProgramSegment {
-                text: ch_s.clone(),
-                start_offset: offset,
-                end_offset: offset + len,
-                start_time: st,
-                end_time: en.max(st + 0.06),
-                is_word_like: true,
-                is_keyword: kw,
-                graphemes: vec![(ch_s.clone(), st, en)],
-            });
-            offset += len;
-            i += 1;
-        } else if c.is_alphanumeric() || c == '\'' || c == '-' {
-            let start_off = offset;
-            let mut text = String::new();
-            let mut graphemes = Vec::new();
-            let first_t = st;
-            let mut last_t = en;
-            let mut any_kw = kw;
-            while i < flat_chars.len() {
-                let (ref cc_s, cst, cen, ckw) = flat_chars[i];
-                let cc = cc_s.chars().next().unwrap_or(' ');
-                if cc.is_alphanumeric() || cc == '\'' || cc == '-' {
-                    text.push_str(cc_s);
-                    graphemes.push((cc_s.clone(), cst, cen));
-                    last_t = last_t.max(cen);
-                    any_kw |= ckw;
-                    offset += cc_s.len();
-                    i += 1;
-                } else {
-                    break;
-                }
-            }
-            segs.push(ProgramSegment {
-                text,
-                start_offset: start_off,
-                end_offset: offset,
-                start_time: first_t,
-                end_time: last_t.max(first_t + 0.06),
-                is_word_like: true,
-                is_keyword: any_kw,
-                graphemes,
-            });
-        } else {
-            let len = ch_s.len();
-            // Attach punctuation to preceding non-whitespace segment (`ie` in VisualizerTempera.js).
-            if let Some(prev) = segs.last_mut()
-                && !prev.text.chars().all(char::is_whitespace)
-            {
-                prev.text.push_str(ch_s);
-                prev.end_offset += len;
-                prev.end_time = prev.end_time.max(en);
-                prev.graphemes.push((ch_s.clone(), st, en));
-            } else {
-                segs.push(ProgramSegment {
-                    text: ch_s.clone(),
-                    start_offset: offset,
-                    end_offset: offset + len,
-                    start_time: st,
-                    end_time: en.max(st + 0.06),
-                    is_word_like: false,
-                    is_keyword: false,
-                    graphemes: vec![(ch_s.clone(), st, en)],
-                });
-            }
-            offset += len;
-            i += 1;
-        }
-    }
-    segs
-}
-
-fn gap_threshold(lines: &[LyricLine]) -> f32 {
-    if lines.len() < 2 {
-        return 1.8;
-    }
-    let mut gaps: Vec<f32> = lines
-        .windows(2)
-        .map(|w| w[1].start - w[0].end.min(w[1].start))
-        .filter(|&g| g > 0.0)
-        .collect();
-    if gaps.is_empty() {
-        return 1.8;
-    }
-    gaps.sort_by(|a, b| a.total_cmp(b));
-    let mid = gaps.len() / 2;
-    let median = if gaps.len() % 2 == 0 {
-        (gaps[mid - 1] + gaps[mid]) * 0.5
-    } else {
-        gaps[mid]
-    };
-    (median * 2.5).clamp(1.25, 3.5)
-}
-
-fn split_oversized(mut lines: Vec<ProgramLine>) -> Vec<Vec<ProgramLine>> {
-    let mut out = Vec::new();
-    let mut guard = 0;
-    while lines.len() > 6
-        || (lines.len() > 1 && lines.last().unwrap().render_end_time - lines[0].start_time > 18.0)
-    {
-        guard += 1;
-        if guard > 256 {
-            break;
-        }
-        let mut best_idx = lines.len().saturating_sub(1).min(4);
-        let mut best_gap = f32::NEG_INFINITY;
-        if lines.len() > 3 {
-            for i in 2..(lines.len() - 1) {
-                let g = lines[i].start_time - lines[i - 1].render_end_time;
-                if g > best_gap {
-                    best_gap = g;
-                    best_idx = i;
-                }
-            }
-        }
-        let split_at = best_idx.max(1).min(lines.len() - 1);
-        let tail = lines.split_off(split_at);
-        out.push(lines);
-        lines = tail;
-    }
-    if !lines.is_empty() {
-        out.push(lines);
-    }
-    out
-}
-
-fn classify_paragraph(lines: &[ProgramLine], idx: usize, total: usize) -> ParagraphKind {
-    if lines.iter().any(|l| l.is_chorus || matches!(l.mood, ParagraphMood::Chorus)) {
-        return ParagraphKind::Chorus;
-    }
-    if idx + 1 == total && total > 1 && lines.iter().any(|l| matches!(l.mood, ParagraphMood::Outro)) {
-        return ParagraphKind::Outro;
-    }
-    let span = lines.last().map_or(1.0, |l| l.render_end_time) - lines.first().map_or(0.0, |l| l.start_time);
-    let words: usize = lines
-        .iter()
-        .map(|l| l.segments.iter().filter(|s| s.is_word_like).count())
-        .sum();
-    let exclam: usize = lines
-        .iter()
-        .map(|l| {
-            l.full_text
-                .chars()
-                .filter(|c| matches!(c, '!' | '?' | '！' | '？' | '…'))
-                .count()
-        })
-        .sum();
-    if span <= 3.5 || words <= 3 {
-        ParagraphKind::Breath
-    } else if exclam >= 2 || (words as f32) / span.max(1.0) > 2.5 {
-        ParagraphKind::Lift
-    } else {
-        ParagraphKind::Verse
-    }
+fn build_segments(song: &LyricSong, index: usize) -> Vec<ProgramSegment> {
+    let segments = crate::lyrics::semantic_segments(
+        &song.source.lines[index], song.source_timing.get(index), crate::lyrics::Punctuation::Pin,
+    );
+    segments.into_iter().map(|seg| ProgramSegment {
+        text: seg.text,
+        start_offset: seg.start_offset,
+        end_offset: seg.end_offset,
+        start_time: seg.start_time as f32,
+        end_time: seg.end_time as f32,
+        is_word_like: seg.is_word_like,
+        is_keyword: false,
+        graphemes: seg.graphemes.into_iter().map(|g| (g.ch, g.start_time, g.end_time)).collect(),
+    }).collect()
 }
 
 fn next_flow_angle(prev: Option<f32>, seed: u32) -> f32 {
@@ -739,51 +518,17 @@ pub fn build_program(song: &LyricSong, seed_str: &str, whole_line_lyrics: bool) 
         };
     }
 
-    let mut plines: Vec<ProgramLine> = Vec::with_capacity(raw_lines.len());
-    for (i, line) in raw_lines.iter().enumerate() {
-        let next_start = raw_lines.get(i + 1).map_or(f32::INFINITY, |l| l.start);
-        let render_end = line.end.min(next_start).max(line.start);
-        let is_chorus = song
-            .source
-            .lines
-            .get(i)
-            .is_some_and(|l| l.is_chorus)
-            || matches!(line.mood, ParagraphMood::Chorus);
-        plines.push(ProgramLine {
-            source_index: i,
-            start_time: line.start,
-            end_time: line.end,
-            render_end_time: render_end,
-            full_text: line.full_text.clone(),
-            is_chorus,
-            mood: line.mood,
-            segments: build_segments(line),
-        });
-    }
-
-    let thresh = gap_threshold(raw_lines);
-    let mut drafts: Vec<Vec<ProgramLine>> = Vec::new();
-    let mut cur: Vec<ProgramLine> = Vec::new();
-    for pl in &plines {
-        if let Some(prev) = cur.last() {
-            let meta_changed = prev.is_chorus != pl.is_chorus
-                || prev.mood != pl.mood
-                || song
-                    .source
-                    .lines
-                    .get(prev.source_index)
-                    .zip(song.source.lines.get(pl.source_index))
-                    .is_some_and(|(a, b)| a.block_index != b.block_index || a.song_part != b.song_part);
-            let gap = pl.start_time - prev.render_end_time;
-            if meta_changed || gap >= thresh {
-                drafts.extend(split_oversized(std::mem::take(&mut cur)));
-            }
-        }
-        cur.push(pl.clone());
-    }
-    if !cur.is_empty() {
-        drafts.extend(split_oversized(cur));
-    }
+    let rows = song.paragraphs(false);
+    let drafts: Vec<Vec<ProgramLine>> = rows.iter().map(|draft| {
+        draft.lines.iter().map(|row| ProgramLine {
+            source_index: row.source_index,
+            start_time: row.line.start as f32,
+            end_time: row.line.end as f32,
+            render_end_time: row.render_end as f32,
+            full_text: row.line.text.clone(),
+            segments: build_segments(song, row.source_index),
+        }).collect()
+    }).collect();
 
     let para_count = drafts.len();
     let mut prev_kind: Option<ShotKind> = None;
@@ -809,7 +554,7 @@ pub fn build_program(song: &LyricSong, seed_str: &str, whole_line_lyrics: bool) 
         .collect();
 
     for (p_idx, p_lines) in drafts.iter().enumerate() {
-        let p_kind = classify_paragraph(p_lines, p_idx, para_count);
+        let p_kind = folia_lyrics::classify(&rows[p_idx].lines, p_idx, para_count);
         let p_end = p_lines.last().map_or(0.0, |l| l.render_end_time);
 
         // Slice paragraph into shot spans (`z` in VisualizerTempera.js).
@@ -891,7 +636,7 @@ pub fn build_program(song: &LyricSong, seed_str: &str, whole_line_lyrics: bool) 
 
         for si in 0..spans.len() {
             if let Some(next_st) = spans.get(si + 1).map(|s| s.start_time) {
-                spans[si].end_time = spans[si].end_time.max(next_st).max(spans[si].start_time + 0.2);
+                spans[si].end_time = next_st.max(spans[si].start_time + 0.2);
             }
         }
 
@@ -941,7 +686,7 @@ pub fn build_program(song: &LyricSong, seed_str: &str, whole_line_lyrics: bool) 
                 }
             }
             if rest_text.is_empty() {
-                for l in &plines {
+                for l in drafts.iter().flatten() {
                     if l.source_index != sp.line_index {
                         rest_text.push_str(&l.full_text);
                         for seg in &l.segments {

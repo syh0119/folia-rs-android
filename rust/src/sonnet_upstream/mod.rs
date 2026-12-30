@@ -2,17 +2,18 @@
 // (`VisualizerSonnet` + `sonnetMotion` + `sonnetDebug` layout/MG/decor + `createSonnetPixiRuntime` + `sonnetPostProcess`).
 
 mod cluster;
+mod credits;
 pub mod decor;
 pub mod gpu;
 pub mod layout;
 pub mod motion;
 pub mod program;
 
-use std::f32::consts::{FRAC_PI_2, TAU};
+use std::f32::consts::TAU;
+use crate::lumiere_upstream::core::{Rgb, Theme};
 
-use crate::fonts::{FontStyleKind, GlyphAtlas};
+use crate::fonts::GlyphAtlas;
 use crate::lyrics::LyricSong;
-use cluster::ClusterShape;
 use decor::{PrimInstance, Transform2D};
 use gpu::{PostUniforms, SonnetGpu};
 use layout::{PlacedGlyph, Placement, Role};
@@ -27,6 +28,7 @@ struct CachedShot {
     s_idx: usize,
     width: u32,
     height: u32,
+    font_scale: f32,
     base_font: f32,
     placements: Vec<Placement>,
     glyphs: Vec<PlacedGlyph>,
@@ -35,6 +37,18 @@ struct CachedShot {
     reveal_done: f32,
     para_seed: u32,
     base_pivot: (f32, f32),
+}
+
+fn reveal_end(focus: &[(f32, f32)], shot_end: f32) -> f32 {
+    focus.iter().map(|&(_, last)| last).reduce(f32::max).unwrap_or(shot_end)
+}
+
+fn animation_scale(options: crate::modes::MotionOptions) -> f32 {
+    options.motion * match options.intensity {
+        0 => 0.65,
+        2 => 1.35,
+        _ => 1.,
+    }
 }
 
 struct TransitionState {
@@ -85,6 +99,8 @@ pub struct UpstreamSonnetEngine {
     song_key: u64,
     cached_shot: Option<CachedShot>,
     instances: Vec<PrimInstance>,
+    overlay_start: usize,
+    poster: Option<credits::Poster>,
     elapsed: f32,
     logical_viewport: [f32; 2],
 }
@@ -97,6 +113,8 @@ impl UpstreamSonnetEngine {
             song_key: 0,
             cached_shot: None,
             instances: Vec::with_capacity(2048),
+            overlay_start: 0,
+            poster: None,
             elapsed: 0.0,
             logical_viewport: [1280.0, 720.0],
         }
@@ -112,11 +130,12 @@ impl UpstreamSonnetEngine {
         // geometry seed. The Android library is not given the Web player's song ID.
         self.program = program::compile_song(song);
         self.cached_shot = None;
+        self.poster = None;
     }
 
-    fn ensure_shot_cache(&mut self, p_idx: usize, s_idx: usize, width: u32, height: u32) {
+    fn ensure_shot_cache(&mut self, atlas: &mut GlyphAtlas, p_idx: usize, s_idx: usize, width: u32, height: u32, font_scale: f32) {
         if let Some(c) = &self.cached_shot {
-            if c.p_idx == p_idx && c.s_idx == s_idx && c.width == width && c.height == height {
+            if c.p_idx == p_idx && c.s_idx == s_idx && c.width == width && c.height == height && c.font_scale == font_scale {
                 return;
             }
         }
@@ -143,19 +162,30 @@ impl UpstreamSonnetEngine {
             ShotKind::QuietTableau => 0.82,
             _ => 1.0,
         };
-        // Official: clamp(24, 112, width / max(7, wordCount * 2.15) * kindMul)
-        let base_font = (w / (word_count * 2.15).max(7.0) * kind_mul).clamp(24.0, 112.0);
-        let placements = layout::compute_shot_layout(&line_segs, shot.kind, para.kind, w, h, base_font);
+        // Official: clamp(24, 112, width / max(7, wordCount * 2.15) * kindMul * lyricsFontScale)
+        let base_font = (w / (word_count * 2.15).max(7.0) * kind_mul * font_scale).clamp(24.0, 112.0);
+        let placements = layout::compute_shot_layout(atlas, &line_segs, shot.kind, para.kind, w, h, base_font);
 
         let mut glyphs = Vec::new();
         let mut seg_focus_ranges = Vec::new();
         let mut seg_glyph_spans = Vec::new();
-        let mut reveal_done = shot.end_time;
+        let mut has_lyrics = false;
+        let mut baselines = std::collections::HashMap::new();
         for pl in &placements {
             if let Some(seg) = flat_segs.get(pl.segment_index) {
-                let mut gs = layout::expand_placement_glyphs(seg, pl, base_font, shot.start_time, shot.end_time);
+                let mut gs = layout::expand_placement_glyphs(atlas, seg, pl, base_font, shot.start_time, shot.end_time);
+                let weight = pl.role.weight();
+                let baseline = *baselines.entry(weight)
+                    .or_insert_with(|| cluster::ClusterShape::text_metrics(atlas, weight).0);
+                for g in &mut gs { g.shape.set_baseline(baseline); }
                 let span_start = glyphs.len();
-                let is_focus = pl.role != Role::Decoration && !gs.is_empty();
+                // Track decorative segments only in shots without semantic text.
+                if !gs.is_empty() && pl.role != Role::Decoration && !has_lyrics {
+                    seg_focus_ranges.clear();
+                    seg_glyph_spans.clear();
+                    has_lyrics = true;
+                }
+                let is_focus = !gs.is_empty() && (!has_lyrics || pl.role != Role::Decoration);
                 let first_t = gs.first().map_or(shot.start_time, |g| g.start_time);
                 let last_t = gs.last().map_or(shot.end_time, |g| g.start_time);
                 glyphs.append(&mut gs);
@@ -163,12 +193,10 @@ impl UpstreamSonnetEngine {
                 if is_focus {
                     seg_focus_ranges.push((first_t, last_t));
                     seg_glyph_spans.push((span_start, span_end));
-                    if last_t > reveal_done {
-                        reveal_done = last_t;
-                    }
                 }
             }
         }
+        let reveal_done = reveal_end(&seg_focus_ranges, shot.end_time);
         let para_seed = hash_str(&format!("{}:{}", self.program.seed, para.id)).wrapping_add((s_idx as u32) * 97);
 
         let base_pivot = if shot.kind == ShotKind::PosterBlocks {
@@ -184,6 +212,7 @@ impl UpstreamSonnetEngine {
             s_idx,
             width,
             height,
+            font_scale,
             base_font,
             placements,
             glyphs,
@@ -240,47 +269,6 @@ impl UpstreamSonnetEngine {
         TransitionState::default()
     }
 
-    fn emit_text_line_screen(
-        instances: &mut Vec<PrimInstance>,
-        atlas: &mut GlyphAtlas,
-        text: &str,
-        cx: f32,
-        cy: f32,
-        font_px: f32,
-        scale_factor: f32,
-        rot: f32,
-        letter_spacing: f32,
-        style: FontStyleKind,
-        color: [f32; 3],
-        alpha: f32,
-    ) {
-        if alpha <= 0.005 || text.trim().is_empty() {
-            return;
-        }
-        use unicode_segmentation::UnicodeSegmentation;
-        let mut advances = Vec::new();
-        let mut total_w = 0.0f32;
-        for ch in text.graphemes(true) {
-            let shape = ClusterShape::new(atlas, ch, (font_px * scale_factor).clamp(16.0, 220.0), style);
-            let adv = (shape.advance_em() * font_px).max(font_px * 0.28) + letter_spacing;
-            advances.push((shape, adv));
-            total_w += adv;
-        }
-        let mut cursor = -total_w * 0.5;
-        let (cs, sn) = (rot.cos(), rot.sin());
-        for (shape, adv) in advances {
-            let lx = cursor + adv * 0.5;
-            cursor += adv;
-            shape.draw(atlas, font_px, |ag, ratio, dx, dy| instances.push(PrimInstance {
-                center: [cx + (lx + dx) * cs - dy * sn, cy + (lx + dx) * sn + dy * cs],
-                half_size: [ag.width * ratio * 0.5, ag.height * ratio * 0.5],
-                uv_rect: [ag.u0, ag.v0, ag.u1, ag.v1],
-                color: [color[0], color[1], color[2], alpha],
-                params: [rot, 0.0, 0.0, 0.0],
-            }));
-        }
-    }
-
     /// Build all Sonnet primitives & rasterize needed glyphs into `atlas` BEFORE atlas GPU upload.
     #[allow(clippy::too_many_arguments)]
     pub fn prepare_frame(
@@ -291,12 +279,13 @@ impl UpstreamSonnetEngine {
         atlas: &mut GlyphAtlas,
         t: f32,
         dt: f32,
-        audio_power: f32,
+        _audio_power: f32,
         options: crate::modes::MotionOptions,
     ) -> PostUniforms {
         self.elapsed += dt.clamp(0.0, 0.1);
         self.sync_song(song);
         self.instances.clear();
+        self.overlay_start = 0;
         atlas.begin_classic_frame(); // release a full shared complex-glyph atlas between frames
 
         // Official CSS logical pixel coordinate space (matching browser host.clientWidth/Height & Nebbia scale_factor)
@@ -309,9 +298,11 @@ impl UpstreamSonnetEngine {
         let lh_u32 = h.round() as u32;
         self.logical_viewport = [w, h];
 
-        let primary = [0.96f32, 0.94, 0.91];
-        let secondary = [0.78f32, 0.80, 0.86];
-        let accent = [0.98f32, 0.58, 0.34];
+        let theme = Theme::for_options(options);
+        let rgb = |c: Rgb| [c.r, c.g, c.b].map(|v| f32::from(v) / 255.);
+        let primary = rgb(theme.primary);
+        let secondary = rgb(theme.secondary);
+        let accent = rgb(theme.accent);
 
         if self.program.paragraphs.is_empty() {
             decor::emit_outer_frame(&mut self.instances, w, h, primary);
@@ -340,7 +331,7 @@ impl UpstreamSonnetEngine {
             }
         }
 
-        self.ensure_shot_cache(p_idx, s_idx, lw_u32, lh_u32);
+        self.ensure_shot_cache(atlas, p_idx, s_idx, lw_u32, lh_u32, options.font_scale);
         let trans = self.compute_transition(p_idx, s_idx, t);
 
         let para = &self.program.paragraphs[p_idx];
@@ -410,7 +401,7 @@ impl UpstreamSonnetEngine {
             cache.base_pivot
         };
 
-        let cam_h = 0.85f32 * options.motion;
+        let cam_h = animation_scale(options);
         let base_origin_x = w * if shot.kind == ShotKind::PosterBlocks { 0.5 } else { 0.5 + shot.camera.x };
         let base_origin_y = h
             * if shot.kind == ShotKind::PosterBlocks {
@@ -429,13 +420,17 @@ impl UpstreamSonnetEngine {
 
         // 2. MG geometric background (`bgMG` + `ut` + `fixedGeo`) & parallax decor particles (`Pt`)
         let para_seed = cache.para_seed;
+        let draw_duration = ((shot.end_time - shot.start_time) * 0.95)
+            .max(cache.reveal_done - shot.start_time)
+            .min(shot.end_time - shot.start_time).max(1.);
+        let draw_progress = clamp01((t - shot.start_time) / draw_duration);
         decor::emit_mg_geometry(
             &mut self.instances,
             shot.kind,
             para_seed,
             w,
             h,
-            shot_p,
+            draw_progress,
             &shot_xf,
             primary,
             secondary,
@@ -472,6 +467,7 @@ impl UpstreamSonnetEngine {
                     fpx,
                     w,
                     is_chorus,
+                    (cam.x * w * cam_h, cam.y * h * cam_h),
                     &shot_xf,
                     primary,
                     secondary,
@@ -522,34 +518,48 @@ impl UpstreamSonnetEngine {
             let para_x = cam.x * w * cam_h * g.z_depth * 2.5;
             let para_y = cam.y * h * cam_h * g.z_depth * 2.5;
             let z_scale = 1.0 + g.z_depth * 0.45;
-            let gx = g.base_x + g.enter_x * inv + para_x;
-            let gy = g.base_y + g.enter_y * inv + para_y;
-            let grot = g.final_rotation + g.entry_rotation * inv;
+            let gx = g.base_x + g.enter_x * inv * cam_h + para_x;
+            let gy = g.base_y + g.enter_y * inv * cam_h + para_y;
+            let grot = g.final_rotation + g.entry_rotation * inv * cam_h;
             let gscale = base_scale * z_scale;
 
-            // Official Sonnet uses Bold Sans-Serif (`SansBold` for hero/semi-hero/support, `SansRegular` for decor)
-            let style = match g.role {
-                Role::Decoration => FontStyleKind::SansRegular,
-                _ => FontStyleKind::SansBold,
-            };
-            let target_px = (g.font_px * gscale * shot_xf.scale * scale_factor).clamp(18.0, 220.0);
-            let shape = ClusterShape::new(atlas, &g.ch, target_px, style);
             let (cx, cy) = shot_xf.apply(gx, gy);
             let world_rot = shot_xf.rot + grot;
             let (sn, cs) = world_rot.sin_cos();
-            shape.draw(atlas, g.font_px * gscale * shot_xf.scale, |ag, ratio, dx, dy| {
+            let glow_color = if g.role.is_hero_like() { primary } else { accent };
+            let value = glow_color.into_iter().fold(0_f32, f32::max) * 255.;
+            let strength = clamp01((value - 110.) / 50.);
+            let glow = 0.8 * strength * strength * (3. - 2. * strength);
+            let world_scale = gscale * shot_xf.scale;
+            if glow > 0. && g.role != Role::Decoration
+                && let Some(mask) = g.shape.glow(atlas, g.font_px)
+            {
+                let [dx, dy] = mask.center.map(|v| v * world_scale);
+                self.instances.push(PrimInstance {
+                    center: [cx + dx * cs - dy * sn, cy + dx * sn + dy * cs],
+                    half_size: mask.half.map(|v| v * world_scale),
+                    uv_rect: mask.uv,
+                    color: [glow_color[0], glow_color[1], glow_color[2], glow * alpha],
+                    params: [world_rot, 0., 0., 0.],
+                });
+            }
+            g.shape.draw(atlas, g.font_px * gscale * shot_xf.scale, |ag, ratio, dx, dy| {
             let (wx, wy) = (cx + dx * cs - dy * sn, cy + dx * sn + dy * cs);
             let half_w = ag.width * ratio * 0.5;
             let half_h = ag.height * ratio * 0.5;
             let uv = [ag.u0, ag.v0, ag.u1, ag.v1];
 
+            // Pixi draws a transparent fill with a centered 0.006 em outline.
+            // The fragment shader samples in atlas texels, before world scaling.
+            let radius = (g.font_px * 0.006).clamp(1., 8.) * 0.5
+                * (gscale * shot_xf.scale) / ratio.max(0.001);
             if g.role == Role::Decoration {
                 self.instances.push(PrimInstance {
                     center: [wx, wy],
                     half_size: [half_w, half_h],
                     uv_rect: uv,
-                    color: [accent[0], accent[1], accent[2], alpha * 0.14],
-                    params: [world_rot, 0.0, 0.0, 0.0],
+                    color: [accent[0], accent[1], accent[2], alpha * 0.2 * options.decor],
+                    params: [world_rot, 5.0, radius, 0.0],
                 });
                 return;
             }
@@ -587,97 +597,59 @@ impl UpstreamSonnetEngine {
                             center: [wx + ox, wy + oy],
                             half_size: [half_w, half_h],
                             uv_rect: uv,
-                            color: [accent[0], accent[1], accent[2], g_fade * base_a],
-                            params: [world_rot, 0.0, 0.0, 0.0],
+                            color: [primary[0], primary[1], primary[2], alpha * g_fade * base_a],
+                            params: [world_rot, 5.0, radius, 0.0],
                         });
                     }
                 }
             }
 
             // Main bold glyph
-            let col = if g.role.is_hero_like() { primary } else { secondary };
-            let glow_boost = if g.role == Role::Hero { 0.22 } else { 0.08 };
+            let col = primary;
             self.instances.push(PrimInstance {
                 center: [wx, wy],
                 half_size: [half_w, half_h],
                 uv_rect: uv,
                 color: [col[0], col[1], col[2], alpha],
-                params: [world_rot, 0.0, 0.0, glow_boost],
+                params: [world_rot, 0.0, 0.0, 0.],
             });
             });
         }
 
-        // 5. Screen corner editorial frame (`Xt`) + left vertical `[ THEME ] SONNET BUILT-IN` label
+        self.overlay_start = self.instances.len();
+        let title = song.source.title.as_deref().unwrap_or("").trim();
+        let artist = song.source.artist.as_deref().unwrap_or("").trim();
+        let end = self.program.paragraphs.last().and_then(|p| p.lines.last())
+            .map_or(f32::INFINITY, |l| l.render_end_time);
+        let outro = credits::frame(t - end, !title.is_empty() || !artist.is_empty());
+        if outro.enter > 0. {
+            let viewport = self.logical_viewport;
+            if !self.poster.as_ref().is_some_and(|p| p.matches(title, artist, viewport, options.font_scale)) {
+                self.poster = Some(credits::Poster::new(atlas, title, artist, viewport, options.font_scale));
+            }
+            if let Some(poster) = &self.poster {
+                poster.emit(atlas, &mut self.instances, outro.enter, [primary, secondary, accent]);
+            }
+        }
+
+        // The original frame only adds a corner ornament here. The common
+        // translation pass follows compositing and owns the bottom text.
         decor::emit_outer_frame(&mut self.instances, w, h, primary);
-        Self::emit_text_line_screen(
-            &mut self.instances,
-            atlas,
-            "[ THEME ] SONNET BUILT-IN",
-            16.0,
-            h * 0.62,
-            12.0,
-            scale_factor,
-            -FRAC_PI_2,
-            3.0,
-            FontStyleKind::SansBold,
-            primary,
-            0.22,
-        );
-
-        // 6. Official subtle bottom subtitle preview overlay (active line + next line)
-        let active_idx = song
-            .lines
-            .iter()
-            .rposition(|l| t >= l.start)
-            .unwrap_or(0);
-        let sub_px = (h * 0.032).clamp(13.0, 20.0);
-        if let Some(cur_l) = song.lines.get(active_idx) {
-            Self::emit_text_line_screen(
-                &mut self.instances,
-                atlas,
-                cur_l.full_text.trim(),
-                w * 0.5,
-                h * 0.72,
-                sub_px,
-                scale_factor,
-                0.0,
-                0.8,
-                FontStyleKind::SansRegular,
-                primary,
-                0.38,
-            );
-        }
-        if let Some(next_l) = song.lines.get(active_idx + 1) {
-            Self::emit_text_line_screen(
-                &mut self.instances,
-                atlas,
-                next_l.full_text.trim(),
-                w * 0.5,
-                h * 0.72 + sub_px * 1.55,
-                sub_px * 0.92,
-                scale_factor,
-                0.0,
-                0.6,
-                FontStyleKind::SansRegular,
-                secondary,
-                0.24,
-            );
-        }
 
         // Official default: postProcessEnabled = false (distortion=0, dispersion=0, vignette=0, grain=0)
-        // Only Screen glowLayer + transition blur/mono-glitch are active by default!
+        // Glyph shadows are local. Do not bloom every shape and letter a second time.
         PostUniforms {
             resolution: [phys_w, phys_h],
             time: self.elapsed,
             distortion: 0.0,
             dispersion: 0.0,
-            glow_alpha: (0.36 + audio_power.clamp(0.0, 1.0) * 0.16).min(0.62),
+            glow_alpha: 0.,
             glitch_amount: trans.glitch,
             glitch_seed: trans.glitch_seed,
-            blur_amount: trans.blur,
+            blur_amount: trans.blur.max(outro.blur),
             vignette: 0.0,
             grain: 0.0,
-            scene_alpha: trans.alpha,
+            scene_alpha: trans.alpha * outro.lyric_alpha,
         }
     }
 
@@ -705,7 +677,30 @@ impl UpstreamSonnetEngine {
             height,
             self.logical_viewport,
             &self.instances,
+            self.overlay_start,
             post,
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::modes::MotionOptions;
+
+    #[test]
+    fn reveal_ends_at_last_tracked_onset_or_empty_shot_end() {
+        assert_eq!(reveal_end(&[(2., 4.), (1., 2.5)], 8.), 4.);
+        assert_eq!(reveal_end(&[], 8.), 8.);
+    }
+
+    #[test]
+    fn intensity_scales_both_motion_and_tracking_without_overriding_zero() {
+        for (intensity, expected) in [(0, 0.65), (1, 1.), (2, 1.35)] {
+            let options = MotionOptions { intensity, ..Default::default() };
+            assert_eq!(animation_scale(options), expected);
+            assert_eq!(animation_scale(MotionOptions { motion: 0., ..options }), 0.);
+            assert_eq!(animation_scale(MotionOptions { motion: 1.5, ..options }), 1.5 * expected);
+        }
     }
 }

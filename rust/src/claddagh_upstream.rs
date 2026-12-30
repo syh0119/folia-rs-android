@@ -671,7 +671,7 @@ fn emit_blurred_glyph(
         }
         let unit_css = font_px / g.bucket_px;
         let ox = (g.left + g.width * 0.5 - g.advance * 0.5) * unit_css;
-        let oy = (font_px * 0.32) - (g.top - g.height * 0.5) * unit_css;
+        let oy = (g.baseline - g.top + g.height * 0.5) * unit_css;
         let unit_phys = unit_css * pose.scale * scale_factor;
         let half_w = g.width * unit_phys * 0.5;
         let half_h = g.height * unit_phys * 0.5;

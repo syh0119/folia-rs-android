@@ -35,6 +35,11 @@ modes! {
     Machi = 12 => "machi",
     Metaphor = 13 => "metaphor",
     Cappella = 14 => "cappella",
+    Fume = 15 => "fume",
+    Pendolo = 16 => "pendolo",
+    Miro = 17 => "miro",
+    Diorama = 18 => "diorama",
+    Tune = 19 => "tune",
 }
 
 impl VisualMode {

@@ -4,7 +4,12 @@ use super::palette::Palette;
 
 const TOP: f64 = -0.35;
 const BOTTOM: f64 = 1.35;
-const VIVID: [[f32; 3]; 4] = [[1.0, 0.35, 0.72], [0.35, 0.8, 1.0], [0.72, 0.5, 1.0], [1.0, 0.72, 0.35]];
+const VIVID: [[f32; 3]; 4] = [
+    [1.0, 0.35, 0.72],
+    [0.35, 0.8, 1.0],
+    [0.72, 0.5, 1.0],
+    [1.0, 0.72, 0.35],
+];
 pub(super) type JellyFrame = ([[f32; 4]; 24], [[f32; 4]; 24]);
 
 #[derive(Clone, Copy)]
@@ -42,7 +47,10 @@ impl Jelly {
             let tail = (phase - cycles * std::f64::consts::TAU).min(std::f64::consts::PI);
             2.0 * cycles + 1.0 - tail.cos()
         };
-        self.rise * (seconds + 0.9 * (integral(self.phase + self.rate * seconds) - integral(self.phase)) / self.rate)
+        self.rise
+            * (seconds
+                + 0.9 * (integral(self.phase + self.rate * seconds) - integral(self.phase))
+                    / self.rate)
     }
 
     fn travel_time(&self, distance: f64) -> f64 {
@@ -76,7 +84,8 @@ pub(super) fn jellies(time: f64, aspect: f32, size: f32, palette: &Palette) -> J
         y -= jelly.distance(elapsed);
         let phase = jelly.phase + jelly.rate * elapsed;
         positions[index] = [
-            ((jelly.x + 0.02 * (time * 0.15 + jelly.hue * 10.0).sin()) * f64::from(aspect + 0.2) - 0.1) as f32,
+            ((jelly.x + 0.02 * (time * 0.15 + jelly.hue * 10.0).sin()) * f64::from(aspect + 0.2)
+                - 0.1) as f32,
             y as f32,
             (0.03 + 0.055 * jelly.depth) as f32 * size,
             phase.sin().max(0.0).powi(3) as f32,
@@ -140,7 +149,9 @@ impl LiveJellies {
             }
             let jelly = moving.jelly;
             positions[index] = [
-                ((jelly.x + 0.02 * (time * 0.15 + jelly.hue * 10.0).sin()) * f64::from(aspect + 0.2) - 0.1) as f32,
+                ((jelly.x + 0.02 * (time * 0.15 + jelly.hue * 10.0).sin())
+                    * f64::from(aspect + 0.2)
+                    - 0.1) as f32,
                 moving.y as f32,
                 (0.03 + 0.055 * jelly.depth) as f32 * size,
                 (swim.powi(3) * own).max(kick).min(1.3) as f32,
@@ -153,7 +164,8 @@ impl LiveJellies {
 
 fn jelly_color(jelly: &Jelly, phase: f64, palette: &Palette) -> [f32; 4] {
     let vivid = VIVID[(jelly.hue * 4.0).floor() as usize % 4];
-    let theme = [palette.la, palette.lb, palette.lc][((jelly.hue * 3.7).fract() * 3.0).floor() as usize];
+    let theme =
+        [palette.la, palette.lb, palette.lc][((jelly.hue * 3.7).fract() * 3.0).floor() as usize];
     let shade = (0.45 + 0.55 * jelly.depth) as f32;
     [
         (vivid[0] * 0.65 + theme[0] * 0.35) * shade,

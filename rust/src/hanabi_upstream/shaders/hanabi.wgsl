@@ -188,6 +188,7 @@ struct GlyphIn {
     @location(4) rot_skew_scale: vec4<f32>, // [glyph rotation, skew_x, holder cos, holder sin]
     @location(5) clip_min: vec2<f32>,
     @location(6) clip_max: vec2<f32>,
+    @location(7) stroke_radius: f32,
 }
 
 struct GlyphOut {
@@ -197,6 +198,8 @@ struct GlyphOut {
     @location(2) stage_pos: vec2<f32>,
     @location(3) clip_min: vec2<f32>,
     @location(4) clip_max: vec2<f32>,
+    @location(5) @interpolate(flat) stroke_radius: f32,
+    @location(6) @interpolate(flat) uv_rect: vec4<f32>,
 }
 
 @group(0) @binding(1) var glyph_tex: texture_2d<f32>;
@@ -225,9 +228,14 @@ fn vs_glyph(@builtin(vertex_index) vid: u32, inst: GlyphIn) -> GlyphOut {
     let uv01 = c * 0.5 + 0.5;
     var out: GlyphOut;
     out.pos = vec4<f32>(stage_to_ndc(stage_pos), 0.0, 1.0);
-    out.uv = mix(inst.uv_rect.xy, inst.uv_rect.zw, uv01);
+    let pad = inst.stroke_radius / vec2<f32>(textureDimensions(glyph_tex));
+    out.uv = mix(inst.uv_rect.xy - pad, inst.uv_rect.zw + pad, uv01);
+    out.uv_rect = inst.uv_rect;
+    out.stroke_radius = inst.stroke_radius;
     out.color = vec4<f32>(inst.color.rgb, clamp(inst.color.a * view_u.cam_xform.w, 0.0, 1.0));
-    out.stage_pos = inst.center_px + local; // unrotated shot-space clipping
+    // Scrolling strips clip in the rotated strip's own axes. The main lyric
+    // reveal stays in the shot axes, independent of each glyph's rotation.
+    out.stage_pos = inst.center_px + select(local, skewed, inst.stroke_radius > 0.0);
     out.clip_min = inst.clip_min;
     out.clip_max = inst.clip_max;
     return out;
@@ -239,7 +247,29 @@ fn fs_glyph(in: GlyphOut) -> @location(0) vec4<f32> {
         in.stage_pos.y < in.clip_min.y || in.stage_pos.y > in.clip_max.y) {
         discard;
     }
-    let cov = textureSampleLevel(glyph_tex, glyph_samp, in.uv, 0.0).r;
+    var cov: f32;
+    if (in.stroke_radius > 0.0) {
+        // A canvas stroke straddles the contour. Clamp every sample to the
+        // glyph's transparent gutter so a wide stroke never picks up its neighbour.
+        let texel = 1.0 / vec2<f32>(textureDimensions(glyph_tex));
+        let lo = in.uv_rect.xy - texel * 0.5;
+        let hi = in.uv_rect.zw + texel * 0.5;
+        let center = textureSampleLevel(glyph_tex, glyph_samp, clamp(in.uv, lo, hi), 0.).r;
+        var minimum = center;
+        var maximum = center;
+        let r = texel * in.stroke_radius;
+        for (var j = 0; j < 8; j++) {
+            let axis = select(vec2<f32>(1., 0.), vec2<f32>(0., 1.), j % 4 >= 2);
+            let diagonal = vec2<f32>(0.7071, select(0.7071, -0.7071, j >= 6));
+            let d = select(axis, diagonal, j >= 4) * select(-1., 1., j % 2 == 1);
+            let value = textureSampleLevel(glyph_tex, glyph_samp, clamp(in.uv + d * r, lo, hi), 0.).r;
+            minimum = min(minimum, value);
+            maximum = max(maximum, value);
+        }
+        cov = maximum - minimum;
+    } else {
+        cov = textureSampleLevel(glyph_tex, glyph_samp, in.uv, 0.0).r;
+    }
     let a = clamp(in.color.a * cov, 0.0, 1.0);
     if (a <= 0.001) {
         discard;

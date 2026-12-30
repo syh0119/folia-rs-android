@@ -16,8 +16,12 @@ flate2 = "1"
 realfft = "3.5.1"
 rtrb = "0.4.1"
 serde_json = "1"
+swash = { version = "0.2.10", default-features = false, features = ["std"] }
 unicode-bidi = "0.3.18"
 unicode-segmentation = "1.14.0"
+# Use the same baked CJK dictionary as folia-lyrics. Pin the provider data API.
+icu_provider = { version = "=2.4.0", default-features = false }
+icu_segmenter = { version = "=2.4.0", default-features = false, features = ["compiled_data"] }
 folia-lyrics = { git = "https://github.com/Techuouo520/Folia-rust.git", rev = "8ad439f92a635ad1873e3f676951f774e2a85279" }
 folia-core = { git = "https://github.com/Techuouo520/Folia-rust.git", rev = "8ad439f92a635ad1873e3f676951f774e2a85279" }
 

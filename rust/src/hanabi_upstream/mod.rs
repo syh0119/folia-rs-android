@@ -7,11 +7,13 @@
 //! outro credits poster, and audio-onset fireworks (the camera never reacts to beats).
 
 pub(crate) mod beat_detector;
+mod echo;
 pub mod fireworks;
 pub mod geom;
 pub mod gpu;
 pub mod hash;
 mod holder;
+mod lines;
 #[cfg(test)]
 mod hanabi_view_regression;
 pub mod ornaments;
@@ -36,8 +38,7 @@ use gpu::{HanabiDrawPlan, HanabiGpu, HanabiLayerDraws, SkyUniforms, ViewUniforms
 use hash::{SeedRng, clamp01};
 use ornaments::{OrnamentCtx, emit_collage_item, emit_overlay_frame, emit_ornament};
 use palette::{
-    HanabiPalette, HanabiTuning, PaletteId, RenderQuality, SKY_CLEAR_HEX, build_palette,
-    rgb_u32_to_unit, sky_gradient_stops,
+    HanabiPalette, HanabiTuning, PaletteId, RenderQuality, build_palette, sky_gradient_stops,
 };
 use program::{
     BlockStyle, CollageInput, CollageItem, EnterAnim, ExitAnim, FireworkKind, HanabiProgram,
@@ -60,10 +61,9 @@ struct CachedShot {
     region_cx: f32,
     region_cy: f32,
     world_y: f32,
-    launch_at: f32,
-    exit_at: f32,
-    exit_duration: f32,
-    max_burst_end: f32,
+    life_start: f32,
+    life_end: f32,
+    palette: HanabiPalette,
     built_text: Option<BuiltText>,
     burst_plans: Vec<BurstPlan>,
     launches: Vec<LaunchEvent>,
@@ -71,16 +71,37 @@ struct CachedShot {
     collage: Vec<CollageItem>,
 }
 
+// Songs (including title and artist) invalidate both caches via sync_song.
+// The text layout and palette also depend on settings changed within one song.
+#[derive(Clone, Copy, PartialEq)]
+struct SceneKey {
+    width: u32,
+    height: u32,
+    daylight: bool,
+    custom_bg: bool,
+    font: crate::fonts::FontStyleKind,
+    tuning: HanabiTuning,
+}
+
+impl SceneKey {
+    fn new(width: u32, height: u32, options: MotionOptions, custom_bg: bool, eff: &HanabiTuning) -> Self {
+        Self {
+            width, height, daylight: options.daylight, custom_bg,
+            font: font_style_for(options, true),
+            tuning: *eff,
+        }
+    }
+}
+
 struct CachedParagraph {
-    key: (u32, u32, u32, bool, u8, u32, u32, u32, bool),
-    palette: HanabiPalette,
+    key: SceneKey,
     timeline: ParagraphTimeline,
     ambient: AmbientStage,
     shots: Vec<CachedShot>,
 }
 
 struct CachedCredits {
-    key: (u32, u32, bool, String, String),
+    key: SceneKey,
     palette: HanabiPalette,
     title_built: Option<BuiltText>,
     burst_plans: Vec<BurstPlan>,
@@ -114,7 +135,9 @@ impl UpstreamHanabiEngine {
             profiles: all_profiles(),
             program: build_program(
                 &LyricSong {
+                    row_starts: Vec::new(),
                     revision: 0,
+                    source_timing: Vec::new(),
                     sonnet_seed: None,
                     classic_word_colors: Vec::new(),
                     source: Default::default(),
@@ -179,7 +202,7 @@ impl UpstreamHanabiEngine {
         t.collage *= options.decor;
         t.render_quality = match options.intensity {
             0 => RenderQuality::Low,
-            1 => RenderQuality::Balanced,
+            1 => t.render_quality,
             _ => RenderQuality::Full,
         };
         t
@@ -197,22 +220,7 @@ impl UpstreamHanabiEngine {
         atlas: &mut GlyphAtlas,
         has_custom_bg: bool,
     ) {
-        let quality_code = match eff.render_quality {
-            RenderQuality::Full => 2u8,
-            RenderQuality::Balanced => 1u8,
-            RenderQuality::Low => 0u8,
-        };
-        let key = (
-            width,
-            height,
-            options.font_scale.to_bits(),
-            options.daylight,
-            quality_code,
-            eff.text_motion.to_bits(),
-            eff.collage.to_bits(),
-            eff.spin.to_bits(),
-            eff.text_only,
-        );
+        let key = SceneKey::new(width, height, options, has_custom_bg, eff);
         if self
             .cached_paras
             .get(p_idx)
@@ -227,12 +235,13 @@ impl UpstreamHanabiEngine {
         let h = height.max(1) as f32;
         let unit = w.min(h);
         let dark_sky = eff.sky >= 0.5 && !eff.text_only && !has_custom_bg;
-        let font_style = font_style_for(options, false);
+        let font_style = key.font;
 
+        let paragraph_seed = format!("{}:hanabi-p{p_idx}", self.program.seed);
         let timeline = build_timeline(
             para,
             &self.profiles,
-            &format!("{}:p{}", self.program.seed, p_idx),
+            &paragraph_seed,
             h,
             eff.rise_speed,
             if eff.text_only { 0.0 } else { eff.spin },
@@ -254,7 +263,7 @@ impl UpstreamHanabiEngine {
         let ambient = AmbientStage::new(
             w,
             h,
-            &format!("{}:p{}:amb", self.program.seed, p_idx),
+            &paragraph_seed,
             &para_pal,
             para.start_time,
             para.end_time,
@@ -269,31 +278,33 @@ impl UpstreamHanabiEngine {
 
         let mut prev_recipe: Option<&'static str> = None;
         let mut cached_shots = Vec::with_capacity(para.shots.len());
-        let title_str = song.source.title.as_deref().unwrap_or("");
-        let artist_str = song.source.artist.as_deref().unwrap_or("");
+        let title_str = song.source.title.as_deref().unwrap_or("").trim();
+        let artist_str = song.source.artist.as_deref().unwrap_or("").trim();
+        let motifs: Vec<String> = [title_str, "HANABI", "花火"].into_iter()
+            .filter(|s| !s.is_empty()).map(str::to_owned).collect();
 
         for (s_idx, shot) in para.shots.iter().enumerate() {
             let prof = &self.profiles[shot.profile_index];
             let timing = &timeline.shots[s_idx];
             let pal = build_palette(prof.palette, theme, eff.color_mode, dark_sky);
-            let shot_seed = format!("{}:{}", self.program.seed, shot.id);
+            let shot_seed = format!("{paragraph_seed}:{}", shot.id);
 
             let reg_w = prof.region.w * w;
             let reg_h = prof.region.h * h;
 
             let built_text = if !shot.is_bridge {
                 shot.line.as_ref().map(|line| {
-                    let mut spec = prof.text;
-                    spec.hero_size *= options.font_scale.clamp(0.6, 1.8);
+                    // VisualizerHanabi applies lyricsFontScale to the external
+                    // subtitles and fallback only. The Pixi shot uses its profile.
                     build_shot_text(
                         line,
                         w,
                         h,
                         reg_w,
                         reg_h,
-                        spec,
+                        prof.text,
                         &pal,
-                        &shot_seed,
+                        &format!("{shot_seed}:text"),
                         timing.enter_at,
                         timing.exit_at,
                         timing.exit_duration,
@@ -333,7 +344,7 @@ impl UpstreamHanabiEngine {
                     .map(|a| (a.x, a.y, a.size, a.sung_at, a.blank))
                     .collect();
                 build_shot_fireworks(
-                    &self.program.seed,
+                    &paragraph_seed,
                     &shot.id,
                     s_idx,
                     shot.is_bridge,
@@ -357,7 +368,7 @@ impl UpstreamHanabiEngine {
             let max_burst_end = burst_plans
                 .iter()
                 .map(|b| b.end)
-                .fold(timing.exit_at + timing.exit_duration, f32::max);
+                .fold(f32::NEG_INFINITY, f32::max);
 
             let ornaments: Vec<CachedOrnament> = if !eff.text_only && eff.ornament_amount > 0.002 {
                 prof.ornaments
@@ -367,7 +378,7 @@ impl UpstreamHanabiEngine {
                         layer: ospec.layer,
                         ctx: OrnamentCtx {
                             spec: *ospec,
-                            seed: format!("{shot_seed}:orn{oi}"),
+                            seed: format!("{shot_seed}:ornament{oi}"),
                             start: timing.enter_at,
                             end: timing.exit_at + timing.exit_duration,
                             exit_at: timing.exit_at,
@@ -398,7 +409,7 @@ impl UpstreamHanabiEngine {
                     .map(|l| (l.from_x, l.from_y, l.to_x, l.to_y, l.at, l.duration))
                     .collect();
                 let keyword = extract_shot_keyword(shot.line.as_ref());
-                let opening_meta = if shot.is_bridge && p_idx == 0 && (!title_str.is_empty() || !artist_str.is_empty()) {
+                let opening_meta = if p_idx == 0 && s_idx == 0 && !title_str.is_empty() {
                     Some((title_str, artist_str))
                 } else {
                     None
@@ -424,30 +435,33 @@ impl UpstreamHanabiEngine {
                     start: timing.start,
                     end: timing.end,
                     keyword,
-                    motifs: &[],
+                    motifs: &motifs,
                     main_bursts: &mains_info,
                     launches: &launch_tuples,
                     amount: eff.collage,
                     previous_recipe: prev_recipe,
                     opening_title_artist: opening_meta,
                 });
-                if plan.recipe.is_some() {
-                    prev_recipe = plan.recipe;
-                }
+                prev_recipe = plan.recipe;
                 plan.items
             } else {
                 Vec::new()
             };
 
+            // scene.ts keeps the rig alive for the last launch or collage
+            // animation, even after its lyric has gone off screen.
+            let life_end = (timing.exit_at + timing.exit_duration + 0.3)
+                .max(max_burst_end + 0.05)
+                .max(launches.iter().map(|l| l.at + l.duration + 0.7).fold(f32::NEG_INFINITY, f32::max))
+                .max(collage_plan.iter().map(CollageItem::end_time).fold(f32::NEG_INFINITY, f32::max) + 0.05);
             cached_shots.push(CachedShot {
                 holder: holder::ShotHolder::new(w, h, timing.world_y, timing.spin),
                 region_cx: prof.region.cx,
                 region_cy: prof.region.cy,
                 world_y: timing.world_y,
-                launch_at: timing.launch_at,
-                exit_at: timing.exit_at,
-                exit_duration: timing.exit_duration,
-                max_burst_end,
+                life_start: timing.launch_at.min(timing.enter_at) - 0.25,
+                life_end,
+                palette: pal,
                 built_text,
                 burst_plans,
                 launches,
@@ -458,7 +472,6 @@ impl UpstreamHanabiEngine {
 
         self.cached_paras[p_idx] = Some(CachedParagraph {
             key,
-            palette: para_pal,
             timeline,
             ambient,
             shots: cached_shots,
@@ -483,14 +496,7 @@ impl UpstreamHanabiEngine {
             .filter(|s| !s.trim().is_empty())
             .unwrap_or("")
             .trim();
-        let artist = song
-            .source
-            .artist
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or("")
-            .trim();
-        let key = (width, height, options.daylight, title.to_string(), artist.to_string());
+        let key = SceneKey::new(width, height, options, has_custom_bg, eff);
         if self.cached_credits.as_ref().is_some_and(|c| c.key == key) {
             return;
         }
@@ -498,36 +504,36 @@ impl UpstreamHanabiEngine {
         let h = height.max(1) as f32;
         let unit = w.min(h);
         let dark_sky = eff.sky >= 0.5 && !eff.text_only && !has_custom_bg;
-        let pal = build_palette(PaletteId::Gold, theme, eff.color_mode, dark_sky);
-        let font_style = font_style_for(options, false);
+        let pal = build_palette(PaletteId::Kawaii, theme, eff.color_mode, dark_sky);
+        let font_style = key.font;
 
         let title_built = if !title.is_empty() {
             let line = make_credits_title_line(title);
             let spec = TextSpec {
-                hero_size: 0.115 * options.font_scale.clamp(0.6, 1.8),
-                emphasis: 0.0,
+                hero_size: 0.11,
+                emphasis: 0.2,
                 tilt: 0.0,
-                stagger: 0.04,
+                stagger: 0.05,
                 outline: false,
-                hard_shadow: false,
+                hard_shadow: true,
                 layout: LayoutKind::Center,
-                block: BlockStyle::None,
-                enter: EnterAnim::Rise,
-                sing: SingAnim::Glow,
-                exit: ExitAnim::Dissolve,
+                block: BlockStyle::Band,
+                enter: EnterAnim::Pop,
+                sing: SingAnim::Color,
+                exit: ExitAnim::Ascend,
             };
             Some(build_shot_text(
                 &line,
                 w,
                 h,
-                w * 0.84,
-                h * 0.4,
+                w * 0.72,
+                h * 0.26,
                 spec,
                 &pal,
-                &format!("{}:credits_title", self.program.seed),
-                1.25,
+                "hanabi:credits:title",
+                1.0,
                 1e6,
-                0.5,
+                1.0,
                 eff.text_motion,
                 atlas,
                 font_style,
@@ -732,15 +738,12 @@ impl UpstreamHanabiEngine {
             let turn = if eff.text_only { 0.0 } else { eff.spin * self.program.spin_direction };
             let view = holder::paragraph_view(width, height, cam, spin_rot, pose, turn);
 
-            let active_shot_idx = cp.timeline.shot_at(time);
-            let active_collage = !eff.text_only
-                && eff.collage > 0.002
-                && cp
-                    .shots
-                    .get(active_shot_idx)
-                    .is_some_and(|s| !s.collage.is_empty());
-
-            // 1. Back sprites (ambient back + back collage + back ornament sprites)
+            // The two ambient planes, dot tile and film rail are siblings
+            // of the spinning world. Cancel just its rotation, before the
+            // camera and the paragraph transition shared by all planes.
+            let fixed = holder::ShotHolder::new(w, h, 0.0, spin_rot);
+            let active_collage = !eff.text_only && eff.collage > 0.0 && !cp.shots.is_empty();
+            let back_glyph_start = self.glyphs.len() as u32;
             let back_sp_start = self.sprites.len() as u32;
             let back_tri_start = self.verts.len() as u32;
             let mut fw_add_list: Vec<SpriteInstance> = Vec::new();
@@ -753,29 +756,17 @@ impl UpstreamHanabiEngine {
                     &mut fw_add_list,
                 );
             }
-            // Back collage items (Patch/Window/Stickers with back_layer) & back ornaments
+            let ambient_end = self.sprites.len() as u32;
+            fixed.flatten(&mut [], &mut self.sprites[back_sp_start as usize..], &mut []);
+            fixed.flatten(&mut [], &mut fw_add_list, &mut []);
+            // Back ornaments precede the cards, which sit behind the lyrics.
             for s in &cp.shots {
-                let vis_end = s.max_burst_end.max(s.exit_at + s.exit_duration);
-                if time < s.launch_at - 0.1 || time > vis_end + 0.1 {
+                if time < s.life_start || time > s.life_end {
                     continue;
                 }
                 let ox = s.region_cx * w;
                 let oy = s.region_cy * h + s.world_y + rise_y;
                 let mark = (self.verts.len(), self.sprites.len(), self.glyphs.len());
-                for item in &s.collage {
-                    let is_back = matches!(
-                        item,
-                        CollageItem::Patch { .. }
-                            | CollageItem::Window { .. }
-                            | CollageItem::Sticker { back_layer: true, .. }
-                    );
-                    if is_back {
-                        emit_collage_item(
-                            item, time, ox, oy, 1.0, unit, &cp.palette, atlas, font_style,
-                            &mut self.verts, &mut self.sprites, &mut self.glyphs,
-                        );
-                    }
-                }
                 for orn in &s.ornaments {
                     if orn.layer == OrnamentLayer::Back {
                         let anchors_ref = if s.built_text.is_some() {
@@ -789,8 +780,17 @@ impl UpstreamHanabiEngine {
                         );
                     }
                 }
+                for item in &s.collage {
+                    if item.is_back() {
+                        emit_collage_item(
+                            item, time, ox, oy, 1.0, unit, &s.palette, atlas, font_style,
+                            &mut self.verts, &mut self.sprites, &mut self.glyphs,
+                        );
+                    }
+                }
                 s.holder.risen(rise_y).flatten(&mut self.verts[mark.0..], &mut self.sprites[mark.1..], &mut self.glyphs[mark.2..]);
             }
+            let back_glyph_end = self.glyphs.len() as u32;
             let back_sp_end = self.sprites.len() as u32;
             let back_tri_end = self.verts.len() as u32;
 
@@ -799,8 +799,7 @@ impl UpstreamHanabiEngine {
             if !eff.text_only {
                 let mut active_plans = Vec::new();
                 for s in &cp.shots {
-                    let vis_end = s.max_burst_end.max(s.exit_at + s.exit_duration);
-                    if time < s.launch_at - 0.05 || time > vis_end + 0.05 {
+                    if time < s.life_start || time > s.life_end {
                         continue;
                     }
                     let ox = s.region_cx * w;
@@ -847,8 +846,7 @@ impl UpstreamHanabiEngine {
             let text_tri_start = self.verts.len() as u32;
             let text_glyph_start = self.glyphs.len() as u32;
             for s in &cp.shots {
-                let vis_end = s.exit_at + s.exit_duration + 0.15;
-                if time < s.launch_at - 0.1 || time > vis_end {
+                if time < s.life_start || time > s.life_end {
                     continue;
                 }
                 if let Some(bt) = &s.built_text {
@@ -878,8 +876,7 @@ impl UpstreamHanabiEngine {
             let front_glyph_start = self.glyphs.len() as u32;
             if !eff.text_only {
                 for s in &cp.shots {
-                    let vis_end = s.max_burst_end.max(s.exit_at + s.exit_duration);
-                    if time < s.launch_at - 0.1 || time > vis_end + 0.1 {
+                    if time < s.life_start || time > s.life_end {
                         continue;
                     }
                     let ox = s.region_cx * w;
@@ -895,22 +892,18 @@ impl UpstreamHanabiEngine {
                         }
                     }
                     for item in &s.collage {
-                        let is_back = matches!(
-                            item,
-                            CollageItem::Patch { .. }
-                                | CollageItem::Window { .. }
-                                | CollageItem::Sticker { back_layer: true, .. }
-                        );
-                        if !is_back {
+                        if !item.is_back() {
                             emit_collage_item(
-                                item, time, ox, oy, 1.0, unit, &cp.palette, atlas, font_style,
+                                item, time, ox, oy, 1.0, unit, &s.palette, atlas, font_style,
                                 &mut self.verts, &mut self.sprites, &mut self.glyphs,
                             );
                         }
                     }
                     s.holder.risen(rise_y).flatten(&mut self.verts[mark.0..], &mut self.sprites[mark.1..], &mut self.glyphs[mark.2..]);
                 }
+                let first = self.sprites.len();
                 cp.ambient.emit_front(time, rise_y, active_collage, &mut self.sprites);
+                fixed.flatten(&mut [], &mut self.sprites[first..], &mut []);
             }
             let front_tri_end = self.verts.len() as u32;
             let front_sp_end = self.sprites.len() as u32;
@@ -923,7 +916,9 @@ impl UpstreamHanabiEngine {
                 has_fireworks: fw_norm_end > fw_norm_start || fw_add_end > fw_add_start,
                 fw_normal_sprites: fw_norm_start..fw_norm_end,
                 fw_add_sprites: fw_add_start..fw_add_end,
-                back_sprites: back_sp_start..back_sp_end,
+                ambient_sprites: back_sp_start..ambient_end,
+                back_sprites: ambient_end..back_sp_end,
+                back_glyphs: back_glyph_start..back_glyph_end,
                 back_tris: back_tri_start..back_tri_end,
                 text_tris: text_tri_start..text_tri_end,
                 text_glyphs: text_glyph_start..text_glyph_end,
@@ -992,15 +987,9 @@ impl UpstreamHanabiEngine {
         let overlay_tri_start = self.verts.len() as u32;
         let overlay_glyph_start = self.glyphs.len() as u32;
         if eff.overlay_frame && !eff.text_only {
-            let active_p = layers_meta.last().map(|l| l.paragraph_index).unwrap_or(0);
-            let ov_pal = self
-                .cached_paras
-                .get(active_p)
-                .and_then(|o| o.as_ref())
-                .map(|c| c.palette.clone())
-                .unwrap_or_else(|| {
-                    build_palette(PaletteId::Gold, &theme, eff.color_mode, !has_custom_bg)
-                });
+            let ov_pal = build_palette(
+                PaletteId::Kawaii, &theme, eff.color_mode, eff.sky >= 0.5 && !has_custom_bg,
+            );
             emit_overlay_frame(
                 w,
                 h,
@@ -1016,18 +1005,13 @@ impl UpstreamHanabiEngine {
 
         // Sky & Screen Bloom
         let sky_stops = sky_gradient_stops(&theme);
-        let sky_clear_rgb = rgb_u32_to_unit(SKY_CLEAR_HEX);
-        let bg_fallback_rgb = [
-            f32::from(theme.background.r) / 255.0,
-            f32::from(theme.background.g) / 255.0,
-            f32::from(theme.background.b) / 255.0,
-        ];
-        let clear_rgb = if eff.sky >= 0.5 && !eff.text_only {
-            sky_clear_rgb
-        } else {
-            bg_fallback_rgb
+        let background = wgpu::Color {
+            r: f64::from(theme.background.r) / 255.0,
+            g: f64::from(theme.background.g) / 255.0,
+            b: f64::from(theme.background.b) / 255.0,
+            a: 1.0,
         };
-        let draw_sky = !has_custom_bg && !eff.text_only && eff.sky > 0.005;
+        let draw_sky = !has_custom_bg && !eff.text_only && eff.sky > 0.002;
         let sky_u = SkyUniforms {
             stop0: [sky_stops[0].0[0], sky_stops[0].0[1], sky_stops[0].0[2], sky_stops[0].1],
             stop1: [sky_stops[1].0[0], sky_stops[1].0[1], sky_stops[1].0[2], sky_stops[1].1],
@@ -1049,7 +1033,7 @@ impl UpstreamHanabiEngine {
         };
 
         HanabiDrawPlan {
-            clear_sky_color: [clear_rgb[0] as f64, clear_rgb[1] as f64, clear_rgb[2] as f64, 1.0],
+            background,
             draw_sky,
             sky: sky_u,
             fw_bloom_strength,

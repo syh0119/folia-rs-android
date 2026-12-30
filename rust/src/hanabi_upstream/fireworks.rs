@@ -1815,9 +1815,9 @@ impl AmbientStage {
         }
 
         if collage_active {
-            // Subtle dot pattern wallpaper behind the scene
-            let rep_u = (self.width * 1.2) / 52.0;
-            let tile_y = (rise_y * 0.35) / 52.0;
+            // The 52px atlas tile is painted at 2x (26 logical pixels).
+            let rep_u = (self.width * 1.2) / 26.0;
+            let tile_y = (rise_y * 0.35) / 26.0;
             normal_out.push(SpriteInstance::tiled(
                 SpriteId::UnitDots,
                 self.width * 0.5,
@@ -1830,7 +1830,7 @@ impl AmbientStage {
                 0.0,
                 -tile_y,
                 rep_u,
-                (self.height * 1.2) / 52.0,
+                (self.height * 1.2) / 26.0,
             ));
         }
     }
@@ -1872,7 +1872,7 @@ impl AmbientStage {
             let f_thick = (self.unit * 0.055).max(20.0);
             let strip_len = self.height * 1.3;
             let film_x = (f_thick * 0.9).max(self.width * 0.022);
-            let period_w = 256.0 * (f_thick / 72.0);
+            let period_w = (f_thick * 1.18 * 3.0).round();
             let offset_px = -(rise_y + self.film_speed * (t - self.start_time));
             let tile_u = -(offset_px / period_w);
             let rep_u = strip_len / period_w;

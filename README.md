@@ -52,8 +52,10 @@ SodaPulse 的 Android 原生歌词渲染引擎。播放器提供 `Surface`、歌
 | Surface 创建、尺寸变化、销毁 | 收取像素宽高；density 是 Kotlin 签名的一部分，不再把像素乘一次。窗口被替换时重建，销毁后不再向旧窗口绘制。 |
 | `nativeSetLiveLrc` / `nativeSyncPlayback` | 接收播放器歌词 JSON（含 `lines`、逐词信息、标题与艺人）或歌词文本、毫秒进度、曲长及播放状态。暂停、续播和跳转由播放器时钟驱动。 |
 | `nativePushPcm` / `nativeSetCoverArt` | 每块 512 个单声道 float 样本；封面为连续 RGBA8，长度必须是宽 × 高 × 4。没有模拟数据源。 |
-| 模式、背景和选项 | 内置 15 个样式：sonnet、lumiere、classic、nebbia、still、partita、tilt、cadenza、claddagh、monet、tempera、hanabi、machi、metaphor、cappella；未知样式返回 -1，由播放器回退 WebView。九项选项按宿主顺序接收；翻译、日间、衬线、粗体四个标志被保存，但当前原生样式不保证按它们改变画面。 |
+| 模式、背景和选项 | [注册表](rust/src/modes.rs) 包含 20 个原生样式。按 ID 0–19 依次为 sonnet、lumiere、classic、nebbia、still、partita、tilt、cadenza、claddagh、monet、tempera、hanabi、machi、metaphor、cappella、fume、pendolo、miro、diorama、tune。未知名称返回 -1，由播放器回退 WebView。引擎按宿主顺序接收九项选项，翻译、日间、衬线和粗体的效果因样式而异。 |
 | `nativePollStats` / `nativePresentedFrames` | 前者返回六个值：FPS、帧时毫秒、歌曲秒数、曲长秒数、模式、暂停。后者只在真正调用呈现后增加，跨 Surface 生命周期累计，供宿主监看停帧。 |
+
+**器乐曲**需要宿主显式传入 `{"lines":[]}` 和正曲长。Diorama 与 [Tune](docs/tune.md) 支持这种输入。先传曲目或先选样式都能保留进度和播放状态。处于其他样式时，引擎记录宿主同步的进度，当前样式的统计显示进度和曲长均为 0、状态为暂停。切回支持器乐的样式后，统计随模式更新，无需重传曲目。
 
 ## 可选 Java AAR
 
@@ -76,9 +78,12 @@ python -B tools/test_android_contract.py --soda-root F:\gemini\soda_pulse --stag
 # rust/ 目录
 cargo test --locked --target x86_64-pc-windows-msvc
 cargo test --locked --target x86_64-pc-windows-msvc --lib player_pipelines_render_after_seek -- --ignored
+cargo test --locked --target x86_64-pc-windows-msvc --lib tune -- --include-ignored --test-threads=1
 ```
 
-如已有播放器编译字节码，可给 Python 验证命令加 `--host-classes <包含com目录的classpath或JAR>`（需要 JDK 的 `javap`）。Vulkan 测试需要 GPU 和系统字体，验证四种样式横竖屏及跳转前后的离屏像素；不代表已在 Android 真机验证 Surface、后台恢复、WebView 回退或整机性能。
+如已有播放器编译字节码，可给 Python 验证命令加 `--host-classes <包含com目录的classpath或JAR>`（需要 JDK 的 `javap`）。不带参数运行 `python -B tools/test_android_contract.py` 可离线检查 JNI 接口及 Android 夹具与 Rust 注册表的一致性。
+
+Vulkan 离屏测试需要 GPU 和系统字体。`player_pipelines_render_after_seek` 覆盖最初四款样式。Tune 专项覆盖器乐加载顺序、反复切换、图集容量和三种尺寸的像素回读。与上游 WebGL2 的两组时钟对照另见 [Tune 复现步骤](docs/tune.md#复现步骤)。Android Surface、后台恢复、WebView 回退和整机性能仍需真机验证。
 
 ## 歌词样式与可选的分析数据
 
@@ -105,12 +110,13 @@ cargo test --locked --target x86_64-pc-windows-msvc --lib player_pipelines_rende
 
 ## 新增样式与来源
 
-本库是 SodaPulse 原生 Folia 样式的统一审查入口；rust/src/modes.rs 定义稳定 ID，0–3 保持不变，4–14 为新增样式。宿主只通过现有 JNI 和同一份 .so 消费，不需要独立应用或另一套 JNI。
+[模式注册表](rust/src/modes.rs) 保留 ID 0–14 的原映射，新增样式使用 15–19。宿主通过现有 JNI 和同一份 `.so` 调用全部样式。
 
 - Still、Partita、Tilt、Cadenza、Claddagh、Monet：核对 [Folia-rust 固定修订](https://github.com/Techuouo520/Folia-rust/tree/8ad439f92a635ad1873e3f676951f774e2a85279/crates/folia-visualizer/src/styles)。
 - Tempera、Hanabi、Machi、Metaphor、Cappella：核对 [Folia 桌面原版固定修订](https://github.com/chthollyphile/folia-major/tree/20381e2ad5faa65f5effd6419c918ab10c8d1761/src/components/visualizer)。上游 AGPLv3 协议文本随 licenses/Folia-rust-AGPL-3.0.txt 分发，笔画数据库的原有声明继续保留。
-- rust/tests/styles.rs 覆盖新增样式的布局与 Vulkan 横竖屏绘制；rust/src/vulkan_test.rs 保留原四款独立回归。能绘制不代表与桌面原版逐像素一致。
+- [Fume 15](docs/fume.md)、[Pendolo 16](docs/pendolo.md)、[Miro 17](docs/miro.md)、[Diorama 18](docs/diorama.md)、[Tune 19](docs/tune.md) 对照 [Folia 0.8.6 固定修订](https://github.com/chthollyphile/folia-major/tree/dee99ca420944f16d0f54c6a318ccfe04f7654ce/src/components/visualizer)。
+- [注册表和样式测试](rust/tests/styles.rs) 检查名称、ID、布局及离屏绘制。[原四款回归](rust/src/vulkan_test.rs) 与 [ID 15–19 的帧测试](rust/src/stage_test.rs) 分开运行。
 
 待修：Cappella、Claddagh、Hanabi、Machi、Metaphor、Tempera 未接共享翻译字幕；Metaphor、Hanabi 的部分同曲歌词更新未使缓存失效；宿主将无封面发为 1×1 不透明占位时，Cappella、Monet 会误判为有效封面。Android 真机的 1× 播放、切歌、旋转、暂停及回退需另行验收。
 
-宿主侧可选回归夹具在 integration/sodapulse/FoliaStageInstrumentation.kt；在播放器 androidTest 源集中运行，而不是通过新增演示应用运行。只有在 Android 上真正运行它才能验证宿主 Surface。
+[Android 回归夹具](integration/sodapulse/FoliaStageInstrumentation.kt) 在播放器的 `androidTest` 源集中运行。它逐一核对 20 个样式的 ID 和横竖屏跳转，检查 `huajian`、`cinerama`、`wavelight`、`stardrift` 四个回退名称，并在释放 Surface 后检查 Tune 两种器乐加载顺序下的 JNI 统计。

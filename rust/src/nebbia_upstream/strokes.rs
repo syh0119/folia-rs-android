@@ -59,7 +59,8 @@ fn decode(data: &[u8]) -> Result<Medians, StrokesError> {
     let count = read_u32(data, &mut at)? as usize;
     let mut out = HashMap::with_capacity(count);
     for _ in 0..count {
-        let ch = char::from_u32(read_u32(data, &mut at)?).ok_or(StrokesError::Format("bad codepoint"))?;
+        let ch = char::from_u32(read_u32(data, &mut at)?)
+            .ok_or(StrokesError::Format("bad codepoint"))?;
         let strokes = read_u16(data, &mut at)? as usize;
         let mut polys = Vec::with_capacity(strokes);
         for _ in 0..strokes {

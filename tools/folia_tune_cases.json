@@ -1,0 +1,18 @@
+[
+  {"name":"first","at":8.16,"scene":"auto","character":"original"},
+  {"name":"next","at":11.7,"scene":"auto","character":"original"},
+  {"name":"day","at":8.16,"scene":"auto","character":"original"},
+  {"name":"end","at":18,"scene":"auto","character":"original"},
+  {"name":"flight","at":8.16,"scene":"flight","character":"original"},
+  {"name":"hills","at":8.16,"scene":"hills","character":"original"},
+  {"name":"room","at":8.16,"scene":"room","character":"original"},
+  {"name":"guitar","at":29.5,"scene":"hills","character":"chatgpt"},
+  {"name":"deck","at":23.4,"scene":"room","character":"claude"},
+  {"name":"stars","at":6,"scene":"flight","character":"deepseek"},
+  {"name":"cabin","at":36.1,"scene":"snow","character":"gemini"},
+  {"name":"sky","at":6.2,"scene":"flight","character":"folia"},
+  {"name":"lamp","at":24.8,"scene":"hills","character":"kimi"},
+  {"name":"fire","at":9.4,"scene":"snow","character":"glm"},
+  {"name":"tea","at":39,"scene":"room","character":"original"},
+  {"name":"walk","at":15.4,"scene":"hills","character":"original"}
+]

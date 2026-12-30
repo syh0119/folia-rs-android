@@ -40,12 +40,22 @@ use typography::{
     eval_credits_timing, eval_glyph_pose, eval_transition,
 };
 
-struct CachedShotScene {
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ShotCacheKey {
     para_idx: usize,
     shot_idx: usize,
     width: u32,
     height: u32,
     scale_bits: u32,
+    main_style: FontStyleKind,
+    daylight: bool,
+    color_mode: palette::ColorMode,
+    show_decor: bool,
+    settle_bits: u32,
+}
+
+struct CachedShotScene {
+    key: ShotCacheKey,
     blocks: Vec<BlockNode>,
     glyphs: Vec<GlyphPlacement>,
     reveal_done: f32,
@@ -141,14 +151,21 @@ impl UpstreamTemperaEngine {
         main_style: FontStyleKind,
     ) {
         let eff = self.effective_tuning(options);
-        let scale_bits = options.font_scale.to_bits();
-        if let Some(ref c) = self.cached_shot
-            && c.para_idx == p_idx
-            && c.shot_idx == s_idx
-            && c.width == width
-            && c.height == height
-            && c.scale_bits == scale_bits
-        {
+        // Blocks bake the palette into vertices. Glyph placement also depends
+        // on the selected face, even when the viewport and scale are unchanged.
+        let key = ShotCacheKey {
+            para_idx: p_idx,
+            shot_idx: s_idx,
+            width,
+            height,
+            scale_bits: options.font_scale.to_bits(),
+            main_style,
+            daylight: options.daylight,
+            color_mode: eff.color_mode,
+            show_decor: eff.show_decor,
+            settle_bits: eff.glyph_settle_stretch.to_bits(),
+        };
+        if self.cached_shot.as_ref().is_some_and(|c| c.key == key) {
             return;
         }
         let Some(para) = self.program.paragraphs.get(p_idx) else {
@@ -174,11 +191,7 @@ impl UpstreamTemperaEngine {
             main_style,
         );
         self.cached_shot = Some(CachedShotScene {
-            para_idx: p_idx,
-            shot_idx: s_idx,
-            width,
-            height,
-            scale_bits,
+            key,
             blocks,
             glyphs,
             reveal_done,

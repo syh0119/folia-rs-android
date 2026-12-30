@@ -35,7 +35,7 @@ impl RenderQuality {
 }
 
 /// Exact `Ma` defaults from `main-DmkUcOks.js`.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct HanabiTuning {
     pub color_mode: ColorMode,
     pub spark_amount: f32,

@@ -14,6 +14,23 @@ from soda_contract import (ABI, BRIDGE, BINDING, HOST, HOST_PREFIX, JAVA_PREFIX,
 
 
 class AndroidLibraryContract(unittest.TestCase):
+    def test_instrumentation_matches_native_registry(self):
+        registry = (ROOT / "rust/src/modes.rs").read_text(encoding="utf-8")
+        fixture = (ROOT / "integration/sodapulse/FoliaStageInstrumentation.kt").read_text(encoding="utf-8")
+        modes = {name: int(index) for index, name in re.findall(r'=\s*(\d+)\s*=>\s*"(\w+)"', registry)}
+
+        def names(key):
+            block = re.search(rf"val\s+{key}\s*=\s*listOf\(([^)]*)\)", fixture)
+            self.assertIsNotNone(block, key)
+            return re.findall(r'"([^"]+)"', block[1])
+
+        native = names("names")
+        fallback = names("fallbackNames")
+        self.assertEqual(len(native), len(modes))
+        self.assertEqual(dict(zip(native, range(len(native)))), modes)
+        self.assertTrue(fallback)
+        self.assertTrue(set(fallback).isdisjoint(modes))
+
     def test_both_entrypoints_and_notices(self):
         self.assertEqual(len(HOST), 15)
         self.assertEqual(len(verify_sources()), 15)

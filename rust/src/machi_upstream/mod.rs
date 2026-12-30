@@ -60,26 +60,8 @@ fn song_seed(song: &LyricSong) -> String {
     }
 }
 
-fn song_fingerprint(song: &LyricSong) -> u64 {
-    let mut h = 0x811c_9dc5u64;
-    let mut feed = |bytes: &[u8]| {
-        for &b in bytes {
-            h ^= b as u64;
-            h = h.wrapping_mul(0x0100_0193);
-        }
-    };
-    feed(song.source.title.as_deref().unwrap_or("").as_bytes());
-    feed(&[0xff]);
-    feed(song.source.artist.as_deref().unwrap_or("").as_bytes());
-    feed(&song.duration.to_bits().to_le_bytes());
-    feed(&(song.lines.len() as u64).to_le_bytes());
-    for l in &song.lines {
-        feed(&l.start.to_bits().to_le_bytes());
-        feed(&l.end.to_bits().to_le_bytes());
-        feed(l.full_text.as_bytes());
-    }
-    h.max(1)
-}
+// engine/lyricScreen.ts applies a new board immediately on a paused seek.
+const SWITCH_SECONDS: f32 = 0.30;
 
 fn eval_door_openness(
     events: &[f32],
@@ -141,6 +123,7 @@ pub struct MachiCpuState {
     pub seed: String,
     pub scene: ResolvedScene,
     pub daylight_opt: bool,
+    serif: bool,
     pub pal: MachiPalette,
     pub stage: BuiltMachiStage,
     pub sign_uvs: SignUvRects,
@@ -171,7 +154,7 @@ impl MachiCpuState {
         let theme = theme_for(options.daylight);
         let pal = MachiPalette::build(&theme, &seed, scene);
         let font_style = font_style_for(options, false);
-        let (sign_atlas, sign_uvs) = build_sign_atlas(atlas, font_style, &pal, song);
+        let (sign_atlas, sign_uvs) = build_sign_atlas(atlas, font_style, &pal, song, scene, &seed);
         let stage = match scene {
             ResolvedScene::Konbini => build_konbini_stage(&seed, &song.lines, &sign_uvs),
             ResolvedScene::Station => build_station_stage(&seed, &sign_uvs),
@@ -183,10 +166,11 @@ impl MachiCpuState {
 
         Self {
             tuning,
-            song_rev: song_fingerprint(song),
+            song_rev: song.revision,
             seed,
             scene,
             daylight_opt: options.daylight,
+            serif: options.serif,
             pal,
             stage,
             sign_uvs,
@@ -235,21 +219,25 @@ impl MachiCpuState {
         Option<RgbaCanvas>,
         Option<RgbaCanvas>,
     ) {
-        let rev = song_fingerprint(song);
+        let rev = song.revision;
         let seed = song_seed(song);
         let next_scene = resolve_scene(&self.tuning, &seed);
         let mut rebuilt_stage = false;
         let mut new_sign_atlas = None;
 
-        if rev != self.song_rev || next_scene != self.scene || options.daylight != self.daylight_opt {
+        // A fresh lyric payload can retime words without changing any line bounds.
+        if rev != self.song_rev || self.seed != seed || next_scene != self.scene
+            || options.daylight != self.daylight_opt || options.serif != self.serif
+        {
             self.song_rev = rev;
             self.seed = seed.clone();
             self.scene = next_scene;
             self.daylight_opt = options.daylight;
+            self.serif = options.serif;
             let theme = theme_for(options.daylight);
             self.pal = MachiPalette::build(&theme, &self.seed, self.scene);
             let font_style = font_style_for(options, false);
-            let (sa, suvs) = build_sign_atlas(atlas, font_style, &self.pal, song);
+            let (sa, suvs) = build_sign_atlas(atlas, font_style, &self.pal, song, self.scene, &self.seed);
             self.sign_uvs = suvs;
             self.sign_atlas = sa.clone();
             new_sign_atlas = Some(sa);
@@ -269,10 +257,10 @@ impl MachiCpuState {
             rebuilt_stage = true;
         }
 
-        let safe_dt = dt.clamp(0.0, 0.05);
+        let safe_dt = if paused { 0.0 } else { dt.clamp(0.0, 0.05) };
         if !paused {
             self.ambient_time += safe_dt;
-            if self.tuning.motion || options.motion > 0.05 {
+            if self.tuning.motion && options.motion > 0.05 {
                 self.motion_time += safe_dt * self.tuning.motion_speed * options.motion.max(0.2);
             }
         }
@@ -296,8 +284,9 @@ impl MachiCpuState {
 
         let font_style = font_style_for(options, false);
         if target_changed {
+            let immediate = paused || self.board_target.is_none();
             self.board_target = Some(target);
-            self.switch_elapsed = 0.0;
+            self.switch_elapsed = if immediate { SWITCH_SECONDS } else { 0.0 };
             let screen_aspect = self
                 .stage
                 .textured_faces
@@ -326,7 +315,7 @@ impl MachiCpuState {
             if self.scene == ResolvedScene::Kowloon {
                 new_hologram = Some(build_hologram_canvas(atlas, font_style, target, &song.lines, song));
             }
-        } else if self.switch_elapsed < 0.35 {
+        } else if !paused && self.switch_elapsed < SWITCH_SECONDS {
             self.switch_elapsed += safe_dt.max(1.0 / 120.0);
         }
 
@@ -398,7 +387,7 @@ impl MachiCpuState {
         let w_px = width.max(2) as f32;
         let h_px = height.max(2) as f32;
         let aspect = w_px / h_px;
-        let cam_motion = self.tuning.motion || options.motion > 0.05;
+        let cam_motion = self.tuning.motion && options.motion > 0.05;
         let cam = MachiCamera::from_framing(
             &self.stage.framing_points,
             self.stage.default_view.clone(),
@@ -437,7 +426,13 @@ impl MachiCpuState {
         let mut lights_dir = [[0.0f32; 4]; 16];
         let mut lights_col = [[0.0f32; 4]; 16];
 
-        let int_flicker = eval_flicker(self.ambient_time + 3.1, &format!("{}:street", self.seed), 0.45);
+        let int_flicker = if paused {
+            1.0
+        } else if self.scene == ResolvedScene::Kowloon {
+            eval_flicker(self.ambient_time + 4.2, &format!("{}:lamp", self.seed), 0.45)
+        } else {
+            eval_flicker(self.ambient_time + 3.1, &format!("{}:street", self.seed), 0.45)
+        };
         let street_lvl = self.look.street_lamps * (0.75 + 0.25 * int_flicker);
         let canopy_flicker = eval_flicker(self.ambient_time + 1.7, &format!("{}:canopy", self.seed), 0.4);
         let neon_lvl = match self.scene {
@@ -449,6 +444,15 @@ impl MachiCpuState {
         let interior_lvl = (1.0 + 0.1 * self.chorus + 0.06 * door_openness) * warm_p;
         let screen_lvl = (1.0 - 0.8 * env_day) * (1.0 + 0.2 * self.chorus);
 
+        // The ambient city light adds the same irradiance to every
+        // normal. Fold it into both hemispheres without an extra uniform.
+        let (hemi_sky, hemi_ground) = if self.scene == ResolvedScene::Kowloon {
+            let scale = 1.1 * neon_lvl * (1.0 - 0.85 * env_day) * (1.0 + beat.thump);
+            let city = Vec3::from(self.pal.get("cityGlow")) * (scale / hemi_int.max(1e-5));
+            ((Vec3::from(hemi_sky) + city).to_array(), (Vec3::from(hemi_ground) + city).to_array())
+        } else {
+            (hemi_sky, hemi_ground)
+        };
         for l in &self.stage.lights {
             if light_count >= 16 {
                 break;
@@ -580,6 +584,7 @@ impl MachiCpuState {
             instanced_draws: Vec::new(),
             wet_draws: Vec::new(),
             glow_draws: Vec::new(),
+            reflection_window: None,
             glass_draws: Vec::new(),
             textured_opaque: Vec::new(),
             textured_add: Vec::new(),
@@ -609,7 +614,7 @@ impl MachiCpuState {
         gpu: &MachiGpu,
         song_time: f32,
         audio_pow: f32,
-        _paused: bool,
+        paused: bool,
         options: MotionOptions,
         width: u32,
         height: u32,
@@ -623,7 +628,12 @@ impl MachiCpuState {
         };
         let env_day = self.env.daylight;
         let inv_day = 1.0 - env_day;
-        let flicker = eval_flicker(self.ambient_time, &self.seed, 1.0);
+        let flicker = if paused { 1.0 } else { eval_flicker(self.ambient_time, &self.seed, 1.0) };
+        let sign_levels = if self.scene == ResolvedScene::Kowloon {
+            scene_kowloon::signs::levels(&self.seed, self.ambient_time, self.look.artificial, self.chorus, flicker, paused)
+        } else {
+            [1.0; 3]
+        };
         let warm_p = self.look.artificial * beat.warm;
 
         // 1. Static Toon Batches
@@ -730,7 +740,11 @@ impl MachiCpuState {
                 c[1] *= ins.shade;
                 c[2] *= ins.shade;
                 let mut mi = MeshInstance::from_mat4(ins.mat, c, ib.gloss);
-                mi.gloss[2] = if ib.unlit_glow { 1.4 } else { ins.shade };
+                mi.gloss[2] = match (ib.unlit_glow, self.scene) {
+                    (true, ResolvedScene::Kowloon) => (0.28 + 0.6 * palette::smoothstep(0.65, 0.2, env_day)) * beat.warm,
+                    (true, _) => 1.4,
+                    _ => ins.shade,
+                };
                 mi.gloss[3] = if ib.unlit_glow { 1.0 } else { 0.0 };
                 plan.instances_data.push(mi);
             }
@@ -894,7 +908,7 @@ impl MachiCpuState {
         }
 
         // 8. Glow Batches
-        let tube_f = eval_flicker(self.ambient_time + 0.6, &format!("{}:tube", self.seed), 2.2);
+        let tube_f = if paused { 1.0 } else { eval_flicker(self.ambient_time + 0.6, &format!("{}:tube", self.seed), 2.2) };
         let canopy_f = eval_flicker(self.ambient_time + 1.7, &format!("{}:canopy", self.seed), 0.4);
         let neon_k_lvl = (0.25 + 0.75 * inv_day) * (0.85 + 0.15 * flicker);
         let hazard_on = self.stage.hazard_active_in_seed && eval_hazard_blink(song_time, &self.seed);
@@ -903,7 +917,7 @@ impl MachiCpuState {
                 "neonRim" => (0.75 + 0.25 * flicker) * (1.0 + 0.4 * self.chorus) * self.look.artificial * beat.group(gb_spec.beat_group),
                 "lampHead" => 0.15 + 0.85 * self.look.street_lamps,
                 "barBacklight" => warm_p * (1.0 + 0.15 * self.chorus),
-                "jukebox" => warm_p * (0.65 + 0.6 * audio_pow),
+                "barJukebox" | "jukebox" => warm_p * (0.65 + 0.6 * audio_pow),
                 "stripPink" | "stripCyan" => neon_k_lvl * beat.group(gb_spec.beat_group),
                 "tube" => warm_p * tube_f * tube_f,
                 "stallBulb" => 0.4 + 0.6 * self.look.street_lamps,
@@ -916,9 +930,35 @@ impl MachiCpuState {
                 "hazard" => if hazard_on { 1.0 } else { 0.06 },
                 _ => warm_p,
             };
-            let col = self.pal.get(gb_spec.role);
+            let (role, gain) = if self.scene == ResolvedScene::Kowloon {
+                match gb_spec.role {
+                    "barBacklight" => ("barBack", 1.2),
+                    "barStrip" => ("neonCyan", 1.6),
+                    "barWindow" => ("barLight", 0.9),
+                    "pendant" => ("interiorLight", 2.0),
+                    "barJukebox" => ("neonAmber", 1.5),
+                    "shopGlow" | "pharmacy" => (gb_spec.role, 0.72),
+                    "cafe" => ("cafeLight", 0.8),
+                    "stripPink" => ("neonPink", 1.3),
+                    "stripCyan" => ("neonCyan", 1.3),
+                    "shopWarm" => ("interiorLight", 0.9),
+                    "tube" => ("tube", 1.5),
+                    "stallBulb" => ("interiorLight", 2.6),
+                    "lampHead" => ("lampCool", 3.0),
+                    "vending" => ("vendingLight", 0.75),
+                    "holoLens" => ("holo", 2.2),
+                    role => (role, 1.0),
+                }
+            } else {
+                (gb_spec.role, 1.0)
+            };
+            let col = self.pal.get(role);
+            let level = level * gain;
             let mut b = BatchUniformData::default();
             b.color_level = [col[0], col[1], col[2], level];
+            if self.scene == ResolvedScene::Kowloon && gb_spec.role == "barWindow" {
+                plan.reflection_window = Some(plan.glow_draws.len());
+            }
             plan.glow_draws.push(DrawCall {
                 slice: mesh.glow_slices[i],
                 batch: b,
@@ -929,8 +969,8 @@ impl MachiCpuState {
         }
 
         // 9. Textured Faces (`SignAtlas`, `StationPylon`, `StationVacancy`, `LyricScreen`, `LedTicker`, `Hologram`, `NoboriFlag`)
-        let switch_glitch = if self.switch_elapsed < 0.35 {
-            ((std::f32::consts::PI * (self.switch_elapsed / 0.35)).sin()).max(0.0).powf(0.7)
+        let switch_glitch = if self.switch_elapsed < SWITCH_SECONDS {
+            ((std::f32::consts::PI * (self.switch_elapsed / SWITCH_SECONDS)).sin()).max(0.0).powf(0.7)
         } else {
             0.0
         };
@@ -939,14 +979,16 @@ impl MachiCpuState {
         } else {
             self.sign_uvs.motel_vac_yes
         };
-        let board_base_lin = palette::srgb_to_linear(self.pal.board_base_srgb);
-        let board_sheen = mix_linear(board_base_lin, [1.0, 1.0, 1.0], 0.25);
-        let (lit_gain, unlit_gain) = if self.pal.board_is_light {
-            (1.15f32, 0.90f32)
+        let light_board = self.pal.board_is_light;
+        let board_base_lin = mul_linear(self.pal.get("boardBase"), if light_board { 0.98 } else { 1.0 });
+        let derived_sky = eval_derived_sky(&self.pal, &self.env, &self.look);
+        let board_sheen = mul_linear(derived_sky[4], 0.35);
+        let (lit_gain, unlit_gain, peak) = if light_board {
+            (1.0, 1.0, 0.8)
         } else {
-            (1.30f32, 0.78f32)
+            (1.25 + 0.2 * self.chorus, 0.9, 0.95)
         };
-        let lyric_bright = (1.0 + 0.28 * self.chorus) * (0.65 + 0.35 * inv_day);
+        let lyric_bright = 1.0 + 0.05 * audio_pow + 0.06 * self.chorus;
         let rain_active = self.env.rain * (0.62 + 0.22 * audio_pow + 0.12 * self.chorus);
 
         for f in &self.stage.textured_faces {
@@ -960,9 +1002,10 @@ impl MachiCpuState {
             b.uv_rect = f.uv_rect;
             let dyn_lvl = match f.kind {
                 TexturedKind::SignAtlas | TexturedKind::SignAtlasAdditive => {
-                    let flicker_mul = if self.scene == ResolvedScene::Kowloon { 0.85 + 0.15 * flicker } else { 0.8 + 0.2 * flicker };
+                    let flicker_mul = 0.8 + 0.2 * flicker;
                     f.level * flicker_mul * (1.0 + 0.08 * self.chorus + 0.05 * audio_pow) * beat.group(f.beat_group)
                 }
+                TexturedKind::KowloonSign(group) => sign_levels[group] * beat.group(f.beat_group),
                 TexturedKind::StationPylon => f.level * (0.85 + 0.15 * self.look.artificial) * beat.group(0),
                 TexturedKind::StationVacancy => f.level * self.look.artificial * beat.group(2),
                 TexturedKind::NoboriFlag(_) => 1.0,
@@ -983,13 +1026,13 @@ impl MachiCpuState {
                         .as_ref()
                         .map(|l| l.eval_reveal(song_time))
                         .unwrap_or([1.0; 3]);
-                    b.screen0 = [row_b[0], row_b[1], row_b[2], 0.035];
+                    b.screen0 = [row_b[0], row_b[1], row_b[2], 0.004];
                     b.screen1 = [rev[0], rev[1], rev[2], switch_glitch];
-                    b.screen2 = [board_base_lin[0], board_base_lin[1], board_base_lin[2], 1.15];
-                    b.screen3 = [lit_gain, unlit_gain, lyric_bright, 96.0];
+                    b.screen2 = [board_base_lin[0], board_base_lin[1], board_base_lin[2], peak];
+                    b.screen3 = [lit_gain, unlit_gain, lyric_bright, 150.0];
                     b.screen4 = beat.swell_at;
                     b.screen5 = beat.swell_amp;
-                    b.screen6 = [board_sheen[0], board_sheen[1], board_sheen[2], 44.0];
+                    b.screen6 = [board_sheen[0], board_sheen[1], board_sheen[2], (150.0 * f.height / f.width).round()];
                     plan.textured_opaque.push(DrawCall {
                         slice: mesh.unit_plane_slice,
                         batch: b,
@@ -1081,7 +1124,7 @@ impl MachiCpuState {
                         reflect: f.reflect,
                     });
                 }
-                TexturedKind::SignAtlas => {
+                TexturedKind::SignAtlas | TexturedKind::KowloonSign(_) => {
                     plan.textured_opaque.push(DrawCall {
                         slice: mesh.unit_plane_slice,
                         batch: b,
@@ -1101,7 +1144,16 @@ impl MachiCpuState {
                 * Mat4::from_rotation_x(-std::f32::consts::FRAC_PI_2)
                 * Mat4::from_scale(Vec3::new(p.size[0], p.size[1], 1.0));
             let col = self.pal.get(p.key);
-            let mult = if p.is_street {
+            let mult = if self.scene == ResolvedScene::Kowloon {
+                pool_scale * match p.key {
+                    "barLight" => warm_p * (1.0 + 0.1 * self.chorus),
+                    "neonPink" | "neonCyan" => neon_k_lvl * beat.neon,
+                    "holo" => 1.0 - 0.85 * env_day,
+                    "interiorLight" => 0.3 + 0.7 * self.look.street_lamps,
+                    "lampCool" => self.look.street_lamps,
+                    _ => 1.0,
+                }
+            } else if p.is_street {
                 pool_scale * (0.75 + 0.25 * self.look.street_lamps)
             } else if p.is_interior {
                 pool_scale * warm_p
@@ -1120,7 +1172,7 @@ impl MachiCpuState {
             });
         }
 
-        let cone_scale = self.look.street_lamps * (1.0 - 0.6 * env_day);
+        let cone_scale = 0.55 * self.look.street_lamps * (1.0 - 0.6 * env_day);
         if cone_scale > 0.01 {
             for (i, c) in self.stage.light_cones.iter().enumerate() {
                 let col = self.pal.get(c.color_key);
@@ -1138,7 +1190,6 @@ impl MachiCpuState {
         }
 
         // 11. Post-Processing Uniforms (`Hr`)
-        let derived_sky = eval_derived_sky(&self.pal, &self.env, &self.look);
         let moon_col = derived_sky[4];
         let sky_bot = plan.sky_bot_linear;
         let flash = eval_lightning(&self.lightning_times, song_time) * self.env.rain;
@@ -1151,8 +1202,14 @@ impl MachiCpuState {
         let cloud_b = mul_linear(mix_linear(sky_bot, [0.55, 0.60, 0.70], 0.55 - 0.25 * self.look.overcast), 0.55);
         let cloud_col = mix_linear(cloud_a, cloud_b, env_day);
 
-        let ga_col = mul_linear(self.pal.get(self.stage.glow_a_key), 0.52 * (1.0 - 0.85 * env_day) * warm_p);
-        let gb_col = mul_linear(self.pal.get(self.stage.glow_b_key), 0.42 * (1.0 - 0.85 * env_day) * self.look.street_lamps);
+        let glow = 1.0 - 0.85 * env_day;
+        let (ga, gb) = if self.scene == ResolvedScene::Kowloon {
+            (0.42 * neon_k_lvl * beat.neon, 0.36 * warm_p)
+        } else {
+            (0.52 * warm_p, 0.42 * self.look.street_lamps)
+        };
+        let ga_col = mul_linear(self.pal.get(self.stage.glow_a_key), ga * glow);
+        let gb_col = mul_linear(self.pal.get(self.stage.glow_b_key), gb * glow);
 
         let focus_depth = match self.tuning.focus {
             FocusMode::Center => cam.focus_distance + self.tuning.focus_offset,

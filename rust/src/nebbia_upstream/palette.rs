@@ -16,11 +16,23 @@ pub fn palette(theme: &Theme, daylight_street: bool) -> Palette {
     let [ah, as_, al] = to_hsl(accent);
     let lb = from_hsl([(ah + 0.55) % 1.0, as_, al]);
     let lc = from_hsl([(ah + 0.9) % 1.0, as_, al]);
-    let sky_mix = [bg[0] * 0.7 + accent[0] * 0.3, bg[1] * 0.7 + accent[1] * 0.3, bg[2] * 0.7 + accent[2] * 0.3];
+    let sky_mix = [
+        bg[0] * 0.7 + accent[0] * 0.3,
+        bg[1] * 0.7 + accent[1] * 0.3,
+        bg[2] * 0.7 + accent[2] * 0.3,
+    ];
     Palette {
         // nebbiaPalette.ts: daylight rain is a neutral overcast sky, independent of accent.
-        sky0: if daylight_street { [0.30, 0.33, 0.37] } else { as_sky(bg, 0.05) },
-        sky1: if daylight_street { [0.54, 0.56, 0.59] } else { as_sky(sky_mix, 0.14) },
+        sky0: if daylight_street {
+            [0.30, 0.33, 0.37]
+        } else {
+            as_sky(bg, 0.05)
+        },
+        sky1: if daylight_street {
+            [0.54, 0.56, 0.59]
+        } else {
+            as_sky(sky_mix, 0.14)
+        },
         la: as_light(accent),
         lb: as_light(lb),
         lc: as_light(lc),
@@ -28,7 +40,11 @@ pub fn palette(theme: &Theme, daylight_street: bool) -> Palette {
 }
 
 fn rgb(color: Rgb) -> [f32; 3] {
-    [f32::from(color.r) / 255.0, f32::from(color.g) / 255.0, f32::from(color.b) / 255.0]
+    [
+        f32::from(color.r) / 255.0,
+        f32::from(color.g) / 255.0,
+        f32::from(color.b) / 255.0,
+    ]
 }
 
 fn to_hsl([r, g, b]: [f32; 3]) -> [f32; 3] {
@@ -66,7 +82,6 @@ fn as_sky(color: [f32; 3], lightness: f32) -> [f32; 3] {
     let [h, s, _] = to_hsl(color);
     from_hsl([h, 0.55_f32.min(s), lightness])
 }
-
 
 #[cfg(test)]
 mod tests {

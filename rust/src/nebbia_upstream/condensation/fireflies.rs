@@ -41,11 +41,18 @@ impl Fly {
         let distance = random(rng, 80.0, 220.0) * k;
         let x = rng.unit() * size[0];
         let y = rng.unit() * size[1];
-        let offset = [angle.cos() * distance, angle.sin() * distance - random(rng, 0.0, 50.0) * k];
+        let offset = [
+            angle.cos() * distance,
+            angle.sin() * distance - random(rng, 0.0, 50.0) * k,
+        ];
         let approach = random(rng, 1.5, 3.0);
         let blink = random(rng, 3.0, 6.0);
         let flashes = 5.0 + (rng.unit() * 6.0).floor();
-        let radius = if rng.unit() < 0.3 { random(rng, 4.5, 6.0) } else { random(rng, 2.5, 4.5) } * k;
+        let radius = if rng.unit() < 0.3 {
+            random(rng, 4.5, 6.0)
+        } else {
+            random(rng, 2.5, 4.5)
+        } * k;
         Self {
             x,
             y,
@@ -94,7 +101,8 @@ impl Fly {
             scale = 0.7 + 0.3 * progress;
             alpha *= 0.45 + 0.55 * progress;
             focus = progress;
-            flap = (0.6 + 0.4 * (self.age * 47.0 + self.phase).sin().abs()) * (1.0 - progress.powi(4));
+            flap =
+                (0.6 + 0.4 * (self.age * 47.0 + self.phase).sin().abs()) * (1.0 - progress.powi(4));
         } else if leaving < 0.0 {
             let stopped = self.age - self.approach;
             let go = smooth(((stopped * 0.9 + self.phase).sin() - 0.2) / 0.4);
@@ -105,11 +113,12 @@ impl Fly {
             self.y += self.crawl.sin() * 7.0 * k * go * dt;
             x = self.x;
             y = self.y;
-            flap =
-                0.35 * ((stopped * 1.7 + self.phase * 3.0).sin() - 0.94).max(0.0) / 0.06 * (stopped * 40.0).sin().abs();
+            flap = 0.35 * ((stopped * 1.7 + self.phase * 3.0).sin() - 0.94).max(0.0) / 0.06
+                * (stopped * 40.0).sin().abs();
         } else {
             let distance = leaving * leaving * self.far;
-            let zig = self.zig * 0.6 * leaving * (self.age * self.frequency * TAU + self.phase).sin();
+            let zig =
+                self.zig * 0.6 * leaving * (self.age * self.frequency * TAU + self.phase).sin();
             x += self.direction.cos() * distance - self.direction.sin() * zig;
             y += self.direction.sin() * distance + self.direction.cos() * zig;
             scale = 1.0 - 0.3 * leaving;
@@ -132,7 +141,17 @@ impl Fly {
             0.0
         };
         let remain = if leaving < 0.0 { 1.0 } else { 1.0 - leaving };
-        [x, y, self.radius * scale, alpha, focus, remain, self.head, flap, glow * remain]
+        [
+            x,
+            y,
+            self.radius * scale,
+            alpha,
+            focus,
+            remain,
+            self.head,
+            flap,
+            glow * remain,
+        ]
     }
 }
 
@@ -178,7 +197,8 @@ impl Fireflies {
             let mut fly = Fly::new(&mut self.random, size);
             fly.age = self.random.unit() * (fly.approach + fly.hold + fly.leave);
             fly.previous = [f32::NAN; 2];
-            self.poses.push(fly.sample(0.0, size[1] / 1000.0, &mut self.random));
+            self.poses
+                .push(fly.sample(0.0, size[1] / 1000.0, &mut self.random));
             self.flies.push(fly);
         }
     }
@@ -188,7 +208,8 @@ impl Fireflies {
             self.resize(size);
         }
         let dt = elapsed.clamp(0.0, 0.1);
-        self.spawn += dt * (100.0 * size[0] * size[1] / (1280.0 * 720.0)) / (3.35 + 4.5 * (7.5 - 1.0 + 0.45));
+        self.spawn +=
+            dt * (100.0 * size[0] * size[1] / (1280.0 * 720.0)) / (3.35 + 4.5 * (7.5 - 1.0 + 0.45));
         while self.spawn >= 1.0 {
             self.flies.push(Fly::new(&mut self.random, size));
             self.spawn -= 1.0;
@@ -199,22 +220,29 @@ impl Fireflies {
         });
         self.poses.clear();
         for fly in &mut self.flies {
-            self.poses.push(fly.sample(dt, size[1] / 1000.0, &mut self.random));
+            self.poses
+                .push(fly.sample(dt, size[1] / 1000.0, &mut self.random));
         }
         let normalize = |color: [f32; 3]| {
             let peak = color.into_iter().fold(0.05_f32, f32::max);
             color.map(|value| value / peak)
         };
-        let colors =
-            [normalize(palette.la), normalize(palette.lb), normalize(palette.lc), [1.0, 0.68, 0.32], [1.0, 0.95, 0.85]];
+        let colors = [
+            normalize(palette.la),
+            normalize(palette.lb),
+            normalize(palette.lc),
+            [1.0, 0.68, 0.32],
+            [1.0, 0.95, 0.85],
+        ];
         self.instances.clear();
-        self.instances.extend(self.flies.iter().zip(&self.poses).map(|(fly, pose)| {
-            let color = colors[fly.tint];
-            [
-                pose[0], pose[1], pose[2], pose[3], pose[4], pose[5], pose[6], pose[7], pose[8], color[0], color[1],
-                color[2],
-            ]
-        }));
+        self.instances
+            .extend(self.flies.iter().zip(&self.poses).map(|(fly, pose)| {
+                let color = colors[fly.tint];
+                [
+                    pose[0], pose[1], pose[2], pose[3], pose[4], pose[5], pose[6], pose[7],
+                    pose[8], color[0], color[1], color[2],
+                ]
+            }));
         &self.instances
     }
 }

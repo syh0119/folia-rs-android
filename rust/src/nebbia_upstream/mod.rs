@@ -6,13 +6,29 @@ mod condensation;
 mod drops;
 mod gpu;
 mod ink;
+#[cfg(test)]
+pub(crate) use ink::stroke_count;
+#[cfg(all(test, not(target_os = "android")))]
+pub(crate) fn wait_for_ink(lyrics: &Lyrics) {
+    ink::warm(lyrics);
+    let start = std::time::Instant::now();
+    while ink::strokes_epoch() == 0
+        || !lyrics.lines.iter().flat_map(|l| l.text.chars())
+            .chain(lyrics.title.as_deref().into_iter().flat_map(str::chars))
+            .filter(|c| !c.is_whitespace()).all(|c| ink::glyph(c).is_some())
+    {
+        assert!(start.elapsed().as_secs() < 60, "glyphs not ready");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+pub(crate) use ink::{Ink, start_stroke_load, stroke_ink};
 mod layout;
 mod palette;
 mod particles;
 mod place;
-mod scene;
 #[cfg(all(test, not(target_os = "android")))]
 mod reference_capture;
+mod scene;
 mod snow;
 mod strokes;
 mod tuning;
@@ -20,9 +36,9 @@ mod tuning;
 use crate::lumiere_upstream::compat::Size;
 use crate::lumiere_upstream::core::{Lyrics, SmartBeat, Theme};
 use crate::lyrics::LyricSong;
-use tuning::Values;
 #[cfg(any(target_os = "android", test))]
 pub(crate) use analysis::NebbiaAnalysis;
+use tuning::Values;
 
 /// All per-frame host inputs are borrowed, including any track-scoped analysis.
 pub(crate) struct NebbiaState<'a> {
@@ -37,8 +53,43 @@ pub(crate) struct NebbiaState<'a> {
 impl<'a> NebbiaState<'a> {
     #[cfg(test)]
     pub(crate) fn unanalysed(theme: &'a Theme, heard: f64) -> Self {
-        Self { theme, daylight: false, shared_background: false, paused: false,
-               smart: SmartBeat { heard, rain_strength: 1.0, ..Default::default() } }
+        Self {
+            theme,
+            daylight: false,
+            shared_background: false,
+            paused: false,
+            smart: SmartBeat {
+                heard,
+                rain_strength: 1.0,
+                ..Default::default()
+            },
+        }
+    }
+}
+
+/// NebbiaSceneClock advances the view outside the glass, independently of
+/// the lyric cursor. Accumulate in f64 until writing the GPU uniform.
+#[derive(Clone, Copy, Default)]
+struct SceneClock {
+    time: f64,
+    elapsed: f32,
+}
+
+impl SceneClock {
+    fn tick(&mut self, dt: f32, paused: bool) {
+        let step = if paused || !dt.is_finite() {
+            0.0
+        } else {
+            f64::from(dt).clamp(0.0, 0.1)
+        };
+        self.time = (self.time + step) % 3600.0;
+        self.elapsed = step as f32;
+    }
+
+    fn song_changed(&mut self) {
+        if self.time > 1000.0 {
+            self.time = 0.0;
+        }
     }
 }
 
@@ -49,16 +100,22 @@ struct Weather {
 }
 
 impl Default for Weather {
-    fn default() -> Self { Self { floor: 0.0, peak: 1.0, energy: 0.0 } }
+    fn default() -> Self {
+        Self {
+            floor: 0.0,
+            peak: 1.0,
+            energy: 0.0,
+        }
+    }
 }
 
 impl Weather {
     /// Heartbeat presents and paused seek redraws must not integrate wall time or PCM.
-    fn advance(&mut self, raw: f32, dt: f32, paused: bool) -> f32 {
-        if paused || !dt.is_finite() || dt <= 0.0 { return 0.0; }
-        let step = dt.min(0.1);
-        (self.energy, self.floor, self.peak) = vocal_energy(self.floor, self.peak, raw.clamp(0.0, 255.0), step);
-        step
+    fn advance(&mut self, raw: f32, step: f32) {
+        if step > 0.0 {
+            (self.energy, self.floor, self.peak) =
+                vocal_energy(self.floor, self.peak, raw.clamp(0.0, 255.0), step);
+        }
     }
 }
 
@@ -76,6 +133,7 @@ pub struct UpstreamNebbiaEngine {
     paint: place::Paint,
     voice: beats::VocalRain,
     motion: beats::Motion,
+    clock: SceneClock,
     weather: Weather,
     lyrics: Lyrics,
     lyrics_key: u64,
@@ -89,6 +147,7 @@ impl UpstreamNebbiaEngine {
             paint: place::Paint::default(),
             voice: beats::VocalRain::default(),
             motion: beats::Motion::default(),
+            clock: SceneClock::default(),
             weather: Weather::default(),
             lyrics: Lyrics::default(),
             lyrics_key: 0,
@@ -102,6 +161,12 @@ impl UpstreamNebbiaEngine {
             return;
         }
         self.lyrics_key = key;
+        // The host can replace the lyrics while keeping the same track.
+        if self.lyrics.title != song.source.title || self.lyrics.artist != song.source.artist
+            || (song.source.title.is_none() && song.source.artist.is_none())
+        {
+            self.clock.song_changed();
+        }
         self.weather = Weather::default();
         self.motion = Default::default();
         self.voice = Default::default();
@@ -130,7 +195,8 @@ impl UpstreamNebbiaEngine {
         }
         self.sync_song(song);
 
-        let elapsed = self.weather.advance(vocal, dt, state.paused);
+        self.clock.tick(dt, state.paused);
+        self.weather.advance(vocal, self.clock.elapsed);
 
         let scale_factor = (width.min(height) as f32 / 540.0).clamp(1.0, 2.4);
         let logical_w = (width as f32 / scale_factor).max(1.0);
@@ -143,13 +209,13 @@ impl UpstreamNebbiaEngine {
                 static_mode: false,
                 paused: state.paused,
                 lyrics: &self.lyrics,
-                time: f64::from(t),
+                lyric_time: f64::from(t),
+                clock: self.clock,
                 size,
                 theme: state.theme,
                 font_scale,
                 tuning: &self.tuning,
                 energy: self.weather.energy,
-                elapsed,
                 see_through: state.shared_background,
                 daylight: state.daylight,
                 smart: state.smart,
@@ -158,7 +224,13 @@ impl UpstreamNebbiaEngine {
             },
             &mut self.paint,
         );
-        self.renderer.prepare(device, queue, &pass, [0.0, 0.0, width as f32, height as f32], scale_factor);
+        self.renderer.prepare(
+            device,
+            queue,
+            &pass,
+            [0.0, 0.0, width as f32, height as f32],
+            scale_factor,
+        );
         self.renderer.render(encoder, target, [0, 0, width, height]);
     }
 }
@@ -195,12 +267,93 @@ mod weather_tests {
     #[test]
     fn paused_presents_freeze_weather_and_resume_uses_one_frame() {
         let mut weather = Weather::default();
-        assert_eq!(weather.advance(160.0, 1.0 / 120.0, false), 1.0 / 120.0);
+        let mut clock = SceneClock::default();
+        clock.tick(1.0 / 120.0, false);
+        weather.advance(160., clock.elapsed);
+        let before = clock.time;
         let held = (weather.energy, weather.floor, weather.peak);
-        for _ in 0..60 { assert_eq!(weather.advance(0., 0.5, true), 0.0); }
+        for _ in 0..60 {
+            clock.tick(0.5, true);
+            weather.advance(0., clock.elapsed);
+            assert_eq!(clock.elapsed, 0.);
+            assert_eq!(clock.time, before);
+        }
         assert_eq!((weather.energy, weather.floor, weather.peak), held);
-        assert_eq!(weather.advance(24.0, 1.0 / 60.0, false), 1.0 / 60.0);
+        clock.tick(1.0 / 60.0, false);
+        weather.advance(24., clock.elapsed);
+        assert!((clock.time - before - 1. / 60.).abs() < 1e-8);
         assert_ne!(weather.energy, held.0);
-        assert_eq!(weather.advance(24.0, 3.0, false), 0.1);
+    }
+
+    #[test]
+    fn paused_seek_keeps_street_and_aquarium_on_the_scene_clock() {
+        let lyrics = Lyrics::default();
+        let analysis = NebbiaAnalysis::from_payload(
+            r#"{"nebbiaAnalysis":{"beats":[{"time":1.5,"downbeat":true}]}}"#,
+        );
+        for behind in ["night", "aquarium"] {
+            let tuning = Values { behind, ..Default::default() };
+            let mut clock = SceneClock::default();
+            let mut motion = beats::Motion::default();
+            let mut voice = beats::VocalRain::default();
+            let mut paint = place::Paint::default();
+            let mut draw = |lyric_time, paused| {
+                clock.tick(1. / 60., paused);
+                gpu::frame_in(
+                    gpu::FrameIn {
+                        render_scale: 1.,
+                        static_mode: false,
+                        paused,
+                        lyrics: &lyrics,
+                        lyric_time,
+                        clock,
+                        size: Size::new(960., 540.),
+                        theme: &Theme::MIDNIGHT,
+                        font_scale: 1.,
+                        tuning: &tuning,
+                        energy: 0.,
+                        see_through: false,
+                        daylight: false,
+                        smart: analysis.at(lyric_time),
+                        voice: &mut voice,
+                        motion: &mut motion,
+                    },
+                    &mut paint,
+                )
+            };
+            let first = draw(1.45, false);
+            for time in [1.45, 1.55, 85., 0.2, 0.2] {
+                let sought = draw(time, true);
+                assert_eq!(sought.elapsed, 0.);
+                assert_eq!(sought.uniforms.time, first.uniforms.time);
+                assert_eq!(sought.uniforms.jelly, first.uniforms.jelly);
+                assert_eq!(sought.uniforms.bursts, first.uniforms.bursts);
+            }
+            let resumed = draw(0.22, false);
+            assert_eq!(resumed.elapsed, 1. / 60.);
+            assert!((resumed.uniforms.time - first.uniforms.time - 1. / 60.).abs() < 1e-6);
+            let playing_seek = draw(125., false);
+            assert!((playing_seek.uniforms.time - 3. / 60.).abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn scene_clock_bounds_long_frames_and_only_resets_long_sessions_on_song_change() {
+        let mut clock = SceneClock::default();
+        for dt in [f32::NAN, f32::INFINITY, -1., 0.] {
+            clock.tick(dt, false);
+            assert_eq!(clock.time, 0.);
+        }
+        clock.tick(3., false);
+        assert_eq!(clock.time, 0.1);
+        clock.time = 1000.;
+        clock.song_changed();
+        assert_eq!(clock.time, 1000.);
+        clock.tick(0.01, false);
+        clock.song_changed();
+        assert_eq!(clock.time, 0.);
+        clock.time = 3599.95;
+        clock.tick(0.5, false);
+        assert!((clock.time - 0.05).abs() < 1e-9);
     }
 }

@@ -1,5 +1,6 @@
 //! Metaphor (隐喻) 1:1 upstream port (`VisualizerMetaphor.js` + `createMetaphorRuntime.js`).
 
+mod camera;
 pub mod diagrams;
 pub mod gpu;
 pub mod hash;
@@ -17,7 +18,7 @@ use crate::fonts::GlyphAtlas;
 use crate::lyrics::LyricSong;
 use crate::metaphor_upstream::diagrams::{
     build_ambient_blobs, build_collisions, build_cue_diagrams, build_page_decor, pack_frame_shapes,
-    AnimatedShape, CollisionEvent, ShapeInstance, SingingOrbiterTarget, COLLISION_APPROACH_SEC,
+    join_shapes, AnimatedShape, CollisionEvent, ShapeInstance, SingingOrbiterTarget, COLLISION_APPROACH_SEC,
 };
 use crate::metaphor_upstream::gpu::{
     DevelopUniform, GlyphUniform, MetaphorCueGpu, MetaphorGpu, ShapeFrameUniform,
@@ -28,7 +29,7 @@ use crate::metaphor_upstream::palette::{
 };
 use crate::metaphor_upstream::program::{
     active_cue_index, active_shot, compile_program, cue_loop_time, cue_melt, cue_reveal,
-    flood_amount, solve_camera, static_camera, CameraLayoutRef, CameraPose, MetaphorCue,
+    flood_amount, static_camera, CameraLayoutRef, CameraPose, MetaphorCue,
     MetaphorProgram, ProgramConfig,
 };
 use crate::metaphor_upstream::typography::{
@@ -46,6 +47,7 @@ const HALFTONE_DOT_PX: f32 = 7.0; // Zn
 pub struct CueSceneSet {
     pub layout: MetaphorLayout,
     pub camera_ref: CameraLayoutRef,
+    camera_track: camera::CameraTrack,
     pub shapes: Vec<AnimatedShape>,
     pub collisions: Vec<CollisionEvent>,
     pub orbiters: Vec<SingingOrbiterTarget>,
@@ -86,7 +88,7 @@ impl MetaphorCpuState {
         );
         let title = song.source.title.as_deref().unwrap_or("").to_string();
         let program = compile_program(
-            &song.lines,
+            &song.source.lines,
             &ProgramConfig {
                 seed: &seed,
                 title: &title,
@@ -144,7 +146,7 @@ impl MetaphorCpuState {
         }
         if prog_changed {
             self.program = compile_program(
-                &song.lines,
+                &song.source.lines,
                 &ProgramConfig {
                     seed: &self.seed,
                     title: &self.title,
@@ -165,9 +167,6 @@ impl MetaphorCpuState {
             let mut times: Vec<f32> = layout.words.iter().map(|w| w.t0).collect();
             times.sort_by(|a, b| a.total_cmp(b));
             times.dedup_by(|a, b| (*a - *b).abs() < 1e-4);
-            if times.is_empty() {
-                return Vec::new();
-            }
             let r = (rng.next_f32() * times.len().min(3) as f32).floor() as usize;
             return times
                 .into_iter()
@@ -200,9 +199,9 @@ impl MetaphorCpuState {
         if !self.sets.contains_key(&cue_idx) {
             let cue = &self.program.cues[cue_idx];
             let mut rng = SeedRng::from_seed(&format!("metaphor:{}:{cue_idx}", self.seed));
-            let line_opt = cue.line_index.and_then(|li| song.lines.get(li));
-            let tokens = if let Some(line) = line_opt {
-                tokenize_lyric_line(line)
+            let line_opt = cue.line_index.and_then(|li| song.source.lines.get(li));
+            let tokens = if let (Some(line), Some(index)) = (line_opt, cue.line_index) {
+                tokenize_lyric_line(line, song.source_timing.get(index))
             } else if !cue.text.is_empty() {
                 tokenize_plain_text(&cue.text, cue.start - 10.0)
             } else {
@@ -257,10 +256,7 @@ impl MetaphorCpuState {
                 self.layout_aspect,
             );
 
-            let mut shapes = Vec::with_capacity(page.0.len() + blobs.len() + diag.0.len());
-            shapes.extend(page.0);
-            shapes.extend(blobs);
-            shapes.extend(diag.0);
+            let shapes = join_shapes([page.0, blobs, diag.0]);
 
             let mut all_notes = page.1;
             all_notes.extend(diag.1);
@@ -309,6 +305,7 @@ impl MetaphorCpuState {
                 CueSceneSet {
                     layout,
                     camera_ref,
+                    camera_track: camera::CameraTrack::default(),
                     shapes,
                     collisions,
                     orbiters,
@@ -378,11 +375,11 @@ impl MetaphorCpuState {
         let static_mode = options.motion <= 0.01;
         let show_text = true;
         let cam = {
-            let set = self.sets.get(&cue_idx).unwrap();
+            let set = self.sets.get_mut(&cue_idx).unwrap();
             if static_mode {
                 static_camera(&set.camera_ref, aspect)
             } else {
-                solve_camera(&shot, &set.camera_ref, local_t, aspect, self.tuning.camera_motion)
+                set.camera_track.pose(&shot, &set.camera_ref, local_t, aspect, self.tuning.camera_motion)
             }
         };
 
@@ -439,7 +436,13 @@ impl MetaphorCpuState {
             shake: [t_8hz, wobble, 0.0, 0.0],
         };
 
-        let dpr = (width.max(1) as f32 / 400.0).clamp(1.0, 2.0);
+        // Desktop/offscreen uses logical pixels. On Android the host supplies only
+        // surface dimensions, so estimate density from the short side as in Sonnet.
+        let dpr = if cfg!(target_os = "android") {
+            (width.min(height) as f32 / 540.0).clamp(1.0, 2.0)
+        } else {
+            1.0
+        };
         let dev_u = DevelopUniform {
             res_dpr_time: [width.max(1) as f32, height.max(1) as f32, dpr, y_time],
             flow_grain_dot_ang: [

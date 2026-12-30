@@ -31,7 +31,7 @@ pub struct AvatarInstance {
     pub uv_rect: [f32; 4],       // u0, v0, u1, v1
     pub col_a: [f32; 4],
     pub col_b: [f32; 4],
-    pub flags: [f32; 4], // has_cover (0/1), border_px, shadow_alpha, 0
+    pub flags: [f32; 4], // source (0=gradient, 1=cover, 2=built-in), border_px, shadow_alpha, sticker
 }
 
 const MAX_BUBBLES: usize = 64;
@@ -49,14 +49,13 @@ pub struct CappellaGpu {
     bubble_buf: wgpu::Buffer,
     avatar_buf: wgpu::Buffer,
     cover_samp: wgpu::Sampler,
-    _fallback_cover_tex: wgpu::Texture,
-    fallback_cover_view: wgpu::TextureView,
+    _builtin_tex: wgpu::Texture,
+    builtin_view: wgpu::TextureView,
     cover_tex: Option<wgpu::Texture>,
     cover_view: Option<wgpu::TextureView>,
     pub has_cover: bool,
 
     bg: wgpu::BindGroup,
-    pub quads: QuadStage,
 }
 
 impl CappellaGpu {
@@ -75,40 +74,34 @@ impl CappellaGpu {
             ..Default::default()
         });
 
-        let fallback_cover_tex = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("cappella_dummy_cover"),
-            size: wgpu::Extent3d {
-                width: 2,
-                height: 2,
-                depth_or_array_layers: 1,
-            },
+        // Keep built-ins available independently of the cover so reactions work
+        // even while a custom image is loaded. Each texel is straight sRGB RGBA8.
+        use std::io::Read;
+        let size = wgpu::Extent3d { width: 576, height: 864, depth_or_array_layers: 1 };
+        let mut pixels = vec![0; (size.width * size.height * 4) as usize];
+        flate2::read::ZlibDecoder::new(&include_bytes!("builtin.rgba.zlib")[..])
+            .read_exact(&mut pixels).expect("embedded Cappella atlas");
+        let builtin_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("Cappella avatars and reactions"),
+            size,
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            format: wgpu::TextureFormat::Rgba8Unorm,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         });
         queue.write_texture(
-            wgpu::TexelCopyTextureInfo {
-                texture: &fallback_cover_tex,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            &[128u8; 16],
+            builtin_tex.as_image_copy(),
+            &pixels,
             wgpu::TexelCopyBufferLayout {
                 offset: 0,
-                bytes_per_row: Some(8),
-                rows_per_image: Some(2),
+                bytes_per_row: Some(size.width * 4),
+                rows_per_image: Some(size.height),
             },
-            wgpu::Extent3d {
-                width: 2,
-                height: 2,
-                depth_or_array_layers: 1,
-            },
+            size,
         );
-        let fallback_cover_view = fallback_cover_tex.create_view(&Default::default());
+        let builtin_view = builtin_tex.create_view(&Default::default());
 
         let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("cappella_bgl"),
@@ -137,6 +130,16 @@ impl CappellaGpu {
                     binding: 2,
                     visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
                     count: None,
                 },
             ],
@@ -169,8 +172,7 @@ impl CappellaGpu {
             mapped_at_creation: false,
         });
 
-        let bg = Self::mk_bg(device, &bgl, &ubuf, &fallback_cover_view, &cover_samp);
-        let quads = QuadStage::new(device, &cover_samp, swap_format, swap_format);
+        let bg = Self::mk_bg(device, &bgl, &ubuf, &builtin_view, &builtin_view, &cover_samp);
 
         Self {
             shader,
@@ -183,13 +185,12 @@ impl CappellaGpu {
             bubble_buf,
             avatar_buf,
             cover_samp,
-            _fallback_cover_tex: fallback_cover_tex,
-            fallback_cover_view,
+            _builtin_tex: builtin_tex,
+            builtin_view,
             cover_tex: None,
             cover_view: None,
             has_cover: false,
             bg,
-            quads,
         }
     }
 
@@ -198,6 +199,7 @@ impl CappellaGpu {
         bgl: &wgpu::BindGroupLayout,
         ubuf: &wgpu::Buffer,
         cover_view: &wgpu::TextureView,
+        builtin_view: &wgpu::TextureView,
         samp: &wgpu::Sampler,
     ) -> wgpu::BindGroup {
         device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -215,6 +217,10 @@ impl CappellaGpu {
                 wgpu::BindGroupEntry {
                     binding: 2,
                     resource: wgpu::BindingResource::Sampler(samp),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(builtin_view),
                 },
             ],
         })
@@ -356,7 +362,7 @@ impl CappellaGpu {
     ) {
         if crate::modes::is_host_cover_placeholder(rgba, width, height) {
             if self.has_cover {
-                self.bg = Self::mk_bg(device, &self.bgl, &self.ubuf, &self.fallback_cover_view, &self.cover_samp);
+                self.bg = Self::mk_bg(device, &self.bgl, &self.ubuf, &self.builtin_view, &self.builtin_view, &self.cover_samp);
                 self.cover_view = None;
                 self.cover_tex = None;
                 self.has_cover = false;
@@ -376,7 +382,7 @@ impl CappellaGpu {
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            format: wgpu::TextureFormat::Rgba8Unorm,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         });
@@ -400,7 +406,7 @@ impl CappellaGpu {
             },
         );
         let view = tex.create_view(&Default::default());
-        self.bg = Self::mk_bg(device, &self.bgl, &self.ubuf, &view, &self.cover_samp);
+        self.bg = Self::mk_bg(device, &self.bgl, &self.ubuf, &view, &self.builtin_view, &self.cover_samp);
         self.cover_view = Some(view);
         self.cover_tex = Some(tex);
         self.has_cover = true;
@@ -414,7 +420,6 @@ impl CappellaGpu {
         let (bp, ap) = Self::mk_pipes(device, &self.shader, &self.pl, swap_format);
         self.bubble_pipe = bp;
         self.avatar_pipe = ap;
-        self.quads.rebuild_swap_pipeline(device, swap_format);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -432,6 +437,7 @@ impl CappellaGpu {
         avatars: &[AvatarInstance],
         quads_data: &[QuadInstance],
         atlas: &mut GlyphAtlas,
+        quads: &QuadStage,
         swap_is_srgb: bool,
     ) {
         let u = CappellaUniform {
@@ -453,8 +459,9 @@ impl CappellaGpu {
             queue.write_buffer(&self.avatar_buf, 0, bytemuck::cast_slice(&avatars[..a_n]));
         }
 
-        self.quads.upload_atlas(queue, atlas);
-        let q_n = self.quads.prepare(queue, width as f32, height as f32, quads_data);
+        // Dirty rows are consumed once. Cached glyphs live on the renderer's shared texture.
+        quads.upload_atlas(queue, atlas);
+        let q_n = quads.prepare(queue, width as f32, height as f32, quads_data);
 
         let load_op = if has_custom_bg {
             wgpu::LoadOp::Load
@@ -490,7 +497,7 @@ impl CappellaGpu {
                 rp.draw(0..6, 0..b_n as u32);
             }
             if q_n > 0 {
-                self.quads.draw_swap(&mut rp, q_n);
+                quads.draw_swap(&mut rp, q_n);
             }
         }
     }

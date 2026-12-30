@@ -18,7 +18,12 @@ struct Batch {
 }
 impl Batch {
     fn new(device: &wgpu::Device, pipeline: wgpu::RenderPipeline) -> Self {
-        Self { pipeline, buffer: instance_buffer(device, 10240), capacity: 10240, count: 0 }
+        Self {
+            pipeline,
+            buffer: instance_buffer(device, 10240),
+            capacity: 10240,
+            count: 0,
+        }
     }
     fn upload(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, data: &[u8], count: usize) {
         if data.len() as u64 > self.capacity {
@@ -59,7 +64,11 @@ impl Gpu {
         let levels = image.width().max(image.height()).ilog2() + 1;
         let texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("folia-nebbia-snow-atlas"),
-            size: wgpu::Extent3d { width: image.width(), height: image.height(), depth_or_array_layers: 1 },
+            size: wgpu::Extent3d {
+                width: image.width(),
+                height: image.height(),
+                depth_or_array_layers: 1,
+            },
             mip_level_count: levels,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
@@ -81,7 +90,11 @@ impl Gpu {
                     bytes_per_row: Some(image.width() * 4),
                     rows_per_image: Some(image.height()),
                 },
-                wgpu::Extent3d { width: image.width(), height: image.height(), depth_or_array_layers: 1 },
+                wgpu::Extent3d {
+                    width: image.width(),
+                    height: image.height(),
+                    depth_or_array_layers: 1,
+                },
             );
             if mip_level + 1 < levels {
                 image = image.downsample_half();
@@ -133,19 +146,51 @@ impl Gpu {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        (Self { snow, flies, flies_active: false, layout, atlas, sampler, uniform, bind: None }, lumps)
+        (
+            Self {
+                snow,
+                flies,
+                flies_active: false,
+                layout,
+                atlas,
+                sampler,
+                uniform,
+                bind: None,
+            },
+            lumps,
+        )
     }
 
-    pub fn bind(&mut self, device: &wgpu::Device, glow: &wgpu::TextureView, behind: &wgpu::TextureView) {
+    pub fn bind(
+        &mut self,
+        device: &wgpu::Device,
+        glow: &wgpu::TextureView,
+        behind: &wgpu::TextureView,
+    ) {
         self.bind = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("folia-nebbia-particle-bind"),
             layout: &self.layout,
             entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: self.uniform.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&self.atlas) },
-                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(glow) },
-                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(behind) },
-                wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::Sampler(&self.sampler) },
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: self.uniform.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&self.atlas),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(glow),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(behind),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: wgpu::BindingResource::Sampler(&self.sampler),
+                },
             ],
         }));
     }
@@ -154,8 +199,16 @@ impl Gpu {
         let size = uniforms.resolution;
         let view = View {
             size,
-            shift: [uniforms.motion[0] * size[0] * 0.35, uniforms.motion[1] * size[1] * 0.35],
-            flags: [f32::from(uniforms.environment[3] < 0.5), f32::from(encode), 2.0, 0.0],
+            shift: [
+                uniforms.motion[0] * size[0] * 0.35,
+                uniforms.motion[1] * size[1] * 0.35,
+            ],
+            flags: [
+                f32::from(uniforms.environment[3] < 0.5),
+                f32::from(encode),
+                2.0,
+                0.0,
+            ],
         };
         queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(&view));
     }
@@ -170,7 +223,12 @@ impl Gpu {
     ) {
         self.view(queue, uniforms, encode);
         self.flies_active = false;
-        self.snow.upload(device, queue, bytemuck::cast_slice(instances), instances.len());
+        self.snow.upload(
+            device,
+            queue,
+            bytemuck::cast_slice(instances),
+            instances.len(),
+        );
     }
 
     pub fn fireflies(
@@ -183,7 +241,12 @@ impl Gpu {
     ) {
         self.view(queue, uniforms, encode);
         self.flies_active = true;
-        self.flies.upload(device, queue, bytemuck::cast_slice(instances), instances.len());
+        self.flies.upload(
+            device,
+            queue,
+            bytemuck::cast_slice(instances),
+            instances.len(),
+        );
     }
 
     pub fn render(
@@ -194,7 +257,11 @@ impl Gpu {
         clip: [u32; 4],
     ) {
         let Some(bind) = &self.bind else { return };
-        let batch = if self.flies_active { &self.flies } else { &self.snow };
+        let batch = if self.flies_active {
+            &self.flies
+        } else {
+            &self.snow
+        };
         if batch.count == 0 {
             return;
         }
@@ -203,8 +270,11 @@ impl Gpu {
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                 view: target,
                 resolve_target: None,
-                ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
-                            })],
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Load,
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
             depth_stencil_attachment: None,
             timestamp_writes: None,
             occlusion_query_set: None,
@@ -258,7 +328,10 @@ fn pipeline(
                 write_mask: wgpu::ColorWrites::ALL,
             })],
         }),
-        primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleStrip, ..Default::default() },
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleStrip,
+            ..Default::default()
+        },
         depth_stencil: None,
         multisample: Default::default(),
         multiview: None,

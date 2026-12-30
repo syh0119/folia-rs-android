@@ -8,7 +8,14 @@ use cosmic_text::{Align, Attrs, Buffer, Color, Family, Metrics, Shaping, Weight,
 fn supported(mode: VisualMode) -> bool {
     matches!(
         mode,
-        VisualMode::Cappella
+        VisualMode::Sonnet
+            | VisualMode::Lumiere
+            | VisualMode::Classic
+            | VisualMode::Nebbia
+            | VisualMode::Cappella
+            | VisualMode::Diorama
+            | VisualMode::Tune
+            | VisualMode::Fume
             | VisualMode::Claddagh
             | VisualMode::Hanabi
             | VisualMode::Machi
@@ -85,8 +92,9 @@ fn raster(
     };
     let sz = match mode {
         VisualMode::Cappella => (16. * scale).max(14.),
+        VisualMode::Fume => (0.022 * vw).clamp(16.8 * scale, 19.2 * scale),
         VisualMode::Claddagh => (0.022 * vw).clamp(17.6, 23.2),
-        VisualMode::Tempera => (0.022 * vw).clamp(16.8, 20.) * scale,
+        VisualMode::Sonnet | VisualMode::Tempera => (0.022 * vw).clamp(16.8, 20.) * scale,
         _ => (0.026 * vw).clamp(18., 20.) * scale,
     };
     let px = (sz * dpr).min(h as f32 * 0.14).max(1.);
@@ -414,7 +422,7 @@ mod tests {
 
     #[test]
     #[ignore = "requires a Vulkan device and system fonts"]
-    fn vulkan_six_final_passes_translation_on_off_on_and_negative_controls() {
+    fn vulkan_final_passes_translation_on_off_on_and_negative_controls() {
         let (d, q, landscape) = fidelity_target();
         let format = landscape.format();
         let a = build_song_from_lrc(
@@ -446,7 +454,10 @@ mod tests {
         for dst in [&landscape, &portrait] {
             let target = dst.create_view(&Default::default());
             let (w, h) = (dst.width(), dst.height());
-            for mode in [Cappella, Claddagh, Hanabi, Machi, Metaphor, Tempera] {
+            for mode in [
+                Sonnet, Lumiere, Classic, Nebbia, Cappella, Claddagh, Hanabi, Machi, Metaphor,
+                Tempera, Diorama, Tune, Fume,
+            ] {
                 let mut layer = None;
                 let mut render = |song: &LyricSong, t, on, mode| {
                     let mut enc = d.create_command_encoder(&Default::default());
@@ -516,9 +527,7 @@ mod tests {
                     equal_top && n > 40 && glyph > 40,
                     "{mode:?} {w}x{h}: {n}, {glyph}"
                 );
-                for skip in [
-                    Sonnet, Classic, Lumiere, Nebbia, Still, Partita, Tilt, Cadenza, Monet,
-                ] {
+                for skip in [Still, Partita, Tilt, Cadenza, Monet, Pendolo, Miro] {
                     assert!(render(&a, 1.5, true, skip) == off);
                 }
                 eprintln!(

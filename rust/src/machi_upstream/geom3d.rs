@@ -982,12 +982,15 @@ impl MachiCamera {
         let near = 0.1f32;
         let far = 200.0f32;
 
-        // Apply zoom into ortho projection bounds directly (Three.js OrthographicCamera divides by zoom).
+        // OrthographicCamera scales the half-extents about the frustum
+        // center. The vertical layout offset remains in camera space.
+        let mid_y = (bottom + top) * 0.5;
+        let half_y = (top - bottom) * 0.5 / view_zoom;
         let proj = Mat4::orthographic_rh(
             left / view_zoom,
             right / view_zoom,
-            bottom / view_zoom,
-            top / view_zoom,
+            mid_y - half_y,
+            mid_y + half_y,
             near,
             far,
         );

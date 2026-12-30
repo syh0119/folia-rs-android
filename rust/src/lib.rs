@@ -11,6 +11,14 @@ mod cadenza_upstream;
 mod cappella_upstream;
 mod claddagh_upstream;
 mod fonts;
+mod fume_upstream;
+mod pendolo_upstream;
+mod miro_upstream;
+mod diorama_upstream;
+mod tune_upstream;
+mod stage;
+#[cfg(all(test, not(target_os = "android")))]
+mod stage_test;
 mod hanabi_upstream;
 #[cfg(test)]
 #[path = "hanabi_upstream/pcm_regression.rs"]
@@ -25,7 +33,7 @@ mod monet_upstream;
 mod nebbia_upstream;
 mod partita_upstream;
 mod quad;
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", test))]
 mod renderer;
 mod shaders;
 mod sonnet_upstream;
@@ -100,6 +108,15 @@ mod android_jni {
         dur_bits: AtomicU32,
         mode: AtomicU8,
         paused: AtomicBool,
+    }
+
+    impl SharedStats {
+        fn publish_playback(&self, renderer: &FoliaRenderer) {
+            self.dur_bits.store(renderer.song_duration().to_bits(), Ordering::Relaxed);
+            self.time_bits.store(renderer.song_time().to_bits(), Ordering::Relaxed);
+            self.paused.store(renderer.paused, Ordering::Relaxed);
+            self.mode.store(renderer.mode as u8, Ordering::Release);
+        }
     }
 
     struct EngineHandle {
@@ -187,7 +204,7 @@ mod android_jni {
                             RenderCmd::Options(options) => renderer.options = options,
                             RenderCmd::SetMode(m) => {
                                 renderer.set_mode(m);
-                                stats_bg.mode.store(m as u8, Ordering::Relaxed);
+                                stats_bg.publish_playback(renderer);
                             }
                             RenderCmd::SetBgMode(bg) => {
                                 renderer.set_bg_mode(bg);
@@ -200,8 +217,8 @@ mod android_jni {
                                 renderer.set_cover_art(rgba, width, height);
                             }
                             RenderCmd::SetPaused(p) => {
-                                renderer.paused = p;
-                                stats_bg.paused.store(p, Ordering::Relaxed);
+                                renderer.set_paused(p);
+                                stats_bg.publish_playback(renderer);
                             }
                             RenderCmd::SetLyrics {
                                 lrc,
@@ -212,21 +229,15 @@ mod android_jni {
                                 is_playing,
                             } => {
                                 renderer.set_lyrics(&lrc, &title, &artist, position_sec, duration_ms, is_playing);
-                                stats_bg
-                                    .dur_bits
-                                    .store(renderer.song_duration().to_bits(), Ordering::Relaxed);
-                                stats_bg
-                                    .time_bits
-                                    .store(renderer.song_time().to_bits(), Ordering::Relaxed);
                                 stats_bg.fps_bits.store(0, Ordering::Relaxed);
-                                stats_bg.paused.store(renderer.paused, Ordering::Relaxed);
+                                stats_bg.publish_playback(renderer);
                             }
                             RenderCmd::SyncPlayback {
                                 position_sec,
                                 is_playing,
                             } => {
                                 renderer.sync_playback(position_sec, is_playing);
-                                stats_bg.paused.store(renderer.paused, Ordering::Relaxed);
+                                stats_bg.publish_playback(renderer);
                             }
                         }
                     };
@@ -387,6 +398,7 @@ mod android_jni {
         is_playing: jboolean,
     ) {
         let eng = start_engine();
+        crate::lyrics::remember_vm(&env);
         let (title, artist) = labels.map(|(t, a)| (get_jstring(&mut env, &t), get_jstring(&mut env, &a))).unwrap_or_default();
         let lrc_str = get_jstring(&mut env, &lrc);
         let _ = eng.tx.send(RenderCmd::SetLyrics {
@@ -418,12 +430,13 @@ mod android_jni {
         let Ok(arr) = env.new_float_array(6) else {
             return std::ptr::null_mut();
         };
+        let mode = eng.stats.mode.load(Ordering::Acquire);
         let data = [
             f32::from_bits(eng.stats.fps_bits.load(Ordering::Relaxed)),
             f32::from_bits(eng.stats.ms_bits.load(Ordering::Relaxed)),
             f32::from_bits(eng.stats.time_bits.load(Ordering::Relaxed)),
             f32::from_bits(eng.stats.dur_bits.load(Ordering::Relaxed)),
-            eng.stats.mode.load(Ordering::Relaxed) as f32,
+            mode as f32,
             if eng.stats.paused.load(Ordering::Relaxed) {
                 1.0
             } else {

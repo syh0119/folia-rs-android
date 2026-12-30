@@ -5,6 +5,7 @@
 //   2.0 = filled circle / soft radial glow (params.z = edge softness)
 //   3.0 = stroked ring (params.z = stroke thickness / radius)
 //   4.0 = stroked rect frame (params.z = stroke px)
+//   5.0 = hollow glyph (params.z = stroke radius in atlas texels)
 
 struct Uniforms {
     viewport: vec2<f32>,
@@ -93,7 +94,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         let half_w = max(in.params.z * 0.5, 0.65);
         let dist_to_ring = abs(d_px - (r_px - half_w));
         cov = 1.0 - smoothstep(half_w - 0.65, half_w + 0.65, dist_to_ring);
-    } else {
+    } else if (mode < 4.5) {
         // Anti-aliased stroked rect frame
         let px = abs(in.local) * in.half_size;
         let edge = in.half_size - px;
@@ -102,6 +103,23 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         let outer = clamp(min_edge + 0.5, 0.0, 1.0);
         let inner = 1.0 - clamp(min_edge - stroke_w + 0.5, 0.0, 1.0);
         cov = outer * inner;
+    } else if (mode > 5.5) {
+        let edge = ((in.local.y + 1.) * 0.5 - abs(in.local.x)) * in.half_size.x;
+        cov = clamp(edge + 0.5, 0., 1.);
+    } else {
+        // Dilation minus erosion. Stay inside the two-texel transparent gutter.
+        let r = min(in.params.z, 1.5) / vec2<f32>(textureDimensions(atlas_tex));
+        let center = textureSampleLevel(atlas_tex, atlas_samp, in.uv, 0.).r;
+        var lo = center;
+        var hi = center;
+        for (var j = 0; j < 4; j++) {
+            let axis = select(vec2<f32>(1., 0.), vec2<f32>(0., 1.), j >= 2);
+            let dir = select(-axis, axis, j % 2 == 1);
+            let a = textureSampleLevel(atlas_tex, atlas_samp, in.uv + dir * r, 0.).r;
+            lo = min(lo, a);
+            hi = max(hi, a);
+        }
+        cov = hi - lo;
     }
 
     let a = clamp(in.color.a * cov, 0.0, 1.0);

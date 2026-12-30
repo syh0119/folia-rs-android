@@ -17,7 +17,7 @@ use crate::cappella_upstream::layout::{
 use crate::fonts::GlyphAtlas;
 use crate::lyrics::{LyricSong, LyricLine};
 use crate::modes::MotionOptions;
-use crate::quad::QuadInstance;
+use crate::quad::{QuadInstance, QuadStage};
 use crate::upstream_glow::{font_style_for, intensity_from_i32, rgba, theme_for, Ease};
 
 const LEFT_AVATAR_CYCLE: [usize; 5] = [0, 3, 6, 1, 4]; // T
@@ -262,10 +262,38 @@ fn hash_unit(key: &str) -> f32 {
     (fnv1a_utf16(key) as f64 / 4_294_967_295.0) as f32
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 pub enum MessageKind {
     Title,
     Lyric,
+    Emo { tile: usize, start: f32, end: f32 },
+}
+
+const BUILTIN_AVATARS: usize = 15;
+const BUILTIN_REACTIONS: usize = 9;
+
+fn builtin_avatar(seed: &str, side: Side, index: usize) -> usize {
+    let right = fnv1a_utf16(&format!("{seed}|right|{BUILTIN_AVATARS}")) as usize % BUILTIN_AVATARS;
+    if side == Side::Right {
+        return right;
+    }
+    let count = BUILTIN_AVATARS - 1;
+    let offset = fnv1a_utf16(&format!("{seed}|left|{count}")) as usize;
+    let left = (index + offset) % count;
+    left + usize::from(left >= right)
+}
+
+fn builtin_uv(index: usize, sticker: bool) -> [f32; 4] {
+    // Half-texel inset keeps the linear filter inside a tile.
+    let (columns, size, top) = if sticker { (3, 192., 288.) } else { (6, 96., 0.) };
+    let x = (index % columns) as f32 * size;
+    let y = top + (index / columns) as f32 * size;
+    [(x + 0.5) / 576., (y + 0.5) / 864., (x + size - 0.5) / 576., (y + size - 0.5) / 864.]
+}
+
+fn reaction_tile(key: &str) -> usize {
+    let fraction = f64::from(fnv1a_utf16(key)) / f64::from(u32::MAX);
+    (fraction * BUILTIN_REACTIONS as f64) as usize % BUILTIN_REACTIONS
 }
 
 #[derive(Clone, Debug)]
@@ -323,7 +351,13 @@ pub fn build_message_sequence(song: &LyricSong, title: &str, cfg: &SequencingCon
     let mut left_idx = 0usize;
     let mut prev_assign: Option<(Side, usize)> = None;
 
+    let cap = (song.lines.len() as f32 * cfg.max_random_emo_ratio).floor() as usize;
+    let mut reactions = 0;
+    let mut since_reaction = cfg.min_lines_between_random_emos;
     for (r, line) in song.lines.iter().enumerate() {
+        let source = &song.source.lines[r];
+        // Stable keys use original double-precision times, before GPU narrowing.
+        let (start, end) = (source.start, source.end);
         let non_ws_chars = line.full_text.chars().filter(|c| !c.is_whitespace()).count();
         let is_short = non_ws_chars <= 12;
 
@@ -339,11 +373,11 @@ pub fn build_message_sequence(song: &LyricSong, title: &str, cfg: &SequencingCon
         let carry_prev = agent_assign.is_none()
             && is_short
             && prev_assign.is_some()
-            && hash_unit(&format!("carry|{}|{r}", line.start)) <= cfg.short_line_carry_chance;
+            && hash_unit(&format!("carry|{start}|{r}")) <= cfg.short_line_carry_chance;
 
         let base_side = cfg.side_sequence[seq_idx % cfg.side_sequence.len()];
         let flipped_side =
-            if !force_right && hash_unit(&format!("flip|{}|{r}", line.start)) < cfg.side_flip_chance {
+            if !force_right && hash_unit(&format!("flip|{start}|{r}")) < cfg.side_flip_chance {
                 match base_side {
                     Side::Left => Side::Right,
                     Side::Right => Side::Left,
@@ -368,15 +402,43 @@ pub fn build_message_sequence(song: &LyricSong, title: &str, cfg: &SequencingCon
             )
         };
 
-        if line.full_text.trim() != INTERLUDE_MARKER {
-            items.push(CappellaMessage {
-                id: format!("line-{:.3}-{r}", line.start),
-                kind: MessageKind::Lyric,
-                text: line.full_text.clone(),
-                line_index: Some(r),
-                side: assigned.0,
-                avatar_index: assigned.1,
-            });
+        let interlude = line.full_text == INTERLUDE_MARKER;
+        let display_end = || {
+            let next = song.source.lines.get(r + 1).map_or(f64::INFINITY, |l| l.start);
+            song.render_end(r).min(next)
+        };
+        let message = |kind, prefix: &str| CappellaMessage {
+            id: format!("{prefix}-{start}-{r}"),
+            kind,
+            text: line.full_text.clone(),
+            line_index: Some(r),
+            side: assigned.0,
+            avatar_index: assigned.1,
+        };
+        if interlude {
+            items.push(message(MessageKind::Emo {
+                tile: reaction_tile(&format!("interlude|{start}|{r}")),
+                start: line.start,
+                end: display_end().max(start + 0.12) as f32,
+            }, "emo"));
+        } else {
+            items.push(message(MessageKind::Lyric, "line"));
+        }
+        since_reaction += 1;
+        if !interlude && reactions < cap && since_reaction >= cfg.min_lines_between_random_emos
+            && end - start >= 0.18 && cfg.random_emo_chance > 0.
+        {
+            let chance = cfg.random_emo_chance;
+            if hash_unit(&format!("random-emo|{start}|{end}|{r}|{chance}")) < chance {
+                let side = if assigned.0 == Side::Right { "right" } else { "left" };
+                items.push(message(MessageKind::Emo {
+                    tile: reaction_tile(&format!("reaction|{start}|{end}|{r}|{side}")),
+                    start: line.end,
+                    end: display_end().max(end + 0.08) as f32,
+                }, "reaction"));
+                reactions += 1;
+                since_reaction = 0;
+            }
         }
 
         if agent_assign.is_some() {
@@ -620,6 +682,9 @@ impl CappellaCpuState {
 
         let active_idx = active_line_index_at(&song.lines, t);
         let is_active_line = |msg: &CappellaMessage| -> (bool, bool) {
+            if let MessageKind::Emo { start, end, .. } = msg.kind {
+                return (t >= start && t < end, t >= end);
+            }
             match (msg.line_index, active_idx) {
                 (Some(li), Some(ai)) => (li == ai, li < ai),
                 (Some(_), None) => (false, false),
@@ -627,12 +692,17 @@ impl CappellaCpuState {
             }
         };
 
+        let sticker_size = |active: bool| if active { motion.emo_active_size } else { motion.emo_inactive_size };
+        let sticker_margin = |active: bool| {
+            48. + if active { (motion.emo_active_size * (motion.active_scale - 1.).max(0.)).ceil() } else { 0. }
+        };
         // Visible slice fitting available vertical height (`ie` in VisualizerCappella.js)
         let candidates: Vec<&CappellaMessage> = self
             .messages
             .iter()
             .filter(|m| match m.kind {
                 MessageKind::Title => true,
+                MessageKind::Emo { start, .. } => t >= start,
                 MessageKind::Lyric => match (m.line_index, active_idx) {
                     (Some(li), Some(ai)) => li <= ai,
                     _ => false,
@@ -645,8 +715,17 @@ impl CappellaCpuState {
         let mut visible: Vec<&CappellaMessage> = Vec::new();
         for msg in candidates.into_iter().rev() {
             let (is_act, _) = is_active_line(msg);
+            if matches!(msg.kind, MessageKind::Emo { .. }) {
+                let height = sticker_size(is_act) + sticker_margin(is_act) + ROW_GAP_CSS;
+                if (acc_h + height > max_list_h && visible.len() >= 2) || visible.len() >= MAX_ROWS_IN_WINDOW {
+                    break;
+                }
+                acc_h += height;
+                visible.insert(0, msg);
+                continue;
+            }
             let font_sz = match msg.kind {
-                MessageKind::Title => base_font_css,
+                MessageKind::Title | MessageKind::Emo { .. } => base_font_css,
                 MessageKind::Lyric => {
                     base_font_css
                         * if is_act {
@@ -724,7 +803,7 @@ impl CappellaCpuState {
         for msg in visible {
             let (is_act, is_pass) = is_active_line(msg);
             let font_sz = match msg.kind {
-                MessageKind::Title => base_font_css,
+                MessageKind::Title | MessageKind::Emo { .. } => base_font_css,
                 MessageKind::Lyric => {
                     base_font_css
                         * if is_act {
@@ -759,7 +838,10 @@ impl CappellaCpuState {
                 Option<usize>,
                 usize,
                 f32,
-            ) = if let (MessageKind::Lyric, Some(li)) = (&msg.kind, msg.line_index) {
+            ) = if let MessageKind::Emo { end, .. } = msg.kind {
+                let size = sticker_size(is_act);
+                (BubbleMeasure { width: size, height: size, lines: 0 }, size, None, 0, end)
+            } else if let (MessageKind::Lyric, Some(li)) = (&msg.kind, msg.line_index) {
                 let line = &song.lines[li];
                 if is_act {
                     let am = self.metrics_cache.get_or_build(
@@ -818,9 +900,12 @@ impl CappellaCpuState {
                 (m, m.height, None, msg.text.chars().count(), 0.0)
             };
 
-            let target_w = meas.width.max(min_w).min(max_text_w + px * 2.0 + 2.0);
+            let sticker = matches!(msg.kind, MessageKind::Emo { .. });
+            let target_w = if sticker { meas.width } else { meas.width.max(min_w).min(max_text_w + px * 2.0 + 2.0) };
             let target_h = meas.height.max(min_h);
-            let margin_top = if is_act && motion.active_scale > 1.0 {
+            let margin_top = if sticker {
+                sticker_margin(is_act)
+            } else if is_act && motion.active_scale > 1.0 {
                 (full_h.max(motion.active_min_height).max(40.0) * (motion.active_scale - 1.0))
                     .ceil()
             } else {
@@ -865,7 +950,8 @@ impl CappellaCpuState {
                 1.0
             };
 
-            let birth_t = match (msg.kind.clone(), msg.line_index) {
+            let birth_t = match (msg.kind, msg.line_index) {
+                (MessageKind::Emo { start, .. }, _) => start,
                 (MessageKind::Title, _) => -10.0,
                 (MessageKind::Lyric, Some(li)) => song.lines[li].start,
                 (MessageKind::Lyric, None) => -10.0,
@@ -985,14 +1071,21 @@ impl CappellaCpuState {
             let av_cy = scale_y(av_y + AVATAR_SIZE_CSS * 0.5) * scale_factor;
             let av_r = (AVATAR_SIZE_CSS * 0.5) * cur_scale * scale_factor;
 
-            let use_cover_img = has_cover && options.decor > 0.0;
+            let seed = song.source.title.as_deref().map(str::trim).filter(|s| !s.is_empty()).unwrap_or("Folia");
+            let (source, uv) = if options.decor <= 0. {
+                (0., avatar_grid_uv(msg.side, msg.avatar_index))
+            } else if has_cover {
+                (1., avatar_grid_uv(msg.side, msg.avatar_index))
+            } else {
+                (2., builtin_uv(builtin_avatar(seed, msg.side, msg.avatar_index), false))
+            };
             self.avatars_scratch.push(AvatarInstance {
                 center_rad_op: [av_cx, av_cy, av_r, row_op],
-                uv_rect: avatar_grid_uv(msg.side, msg.avatar_index),
+                uv_rect: uv,
                 col_a: rgba(theme.primary, 1.0),
                 col_b: rgba(theme.accent, 1.0),
                 flags: [
-                    if use_cover_img { 1.0 } else { 0.0 },
+                    source,
                     scale_factor.max(1.0),
                     0.22,
                     0.0,
@@ -1011,92 +1104,101 @@ impl CappellaCpuState {
             let bw_phys = cur_w * cur_scale * scale_factor;
             let bh_phys = cur_h * cur_scale * scale_factor;
 
-            let r_big = 24.0 * cur_scale * scale_factor;
-            let r_tail = 6.0 * cur_scale * scale_factor;
-            let corners = if is_right {
-                [r_big, r_big, r_tail, r_big] // tl, tr, br(tail), bl
-            } else {
-                [r_big, r_big, r_big, r_tail] // tl, tr, br, bl(tail)
-            };
-
-            let glow_phase = if row.is_act && !static_mode {
-                (t / motion.glow_duration.max(0.2)).fract()
-            } else {
-                0.0
-            };
-            let sweep_a = if is_right {
-                motion.glow_right_alpha
-            } else {
-                motion.glow_left_alpha
-            };
-
-            self.bubbles_scratch.push(BubbleInstance {
-                rect: [bx_phys, by_phys, bw_phys, bh_phys],
-                fill_col: cols.bg,
-                border_col: cols.border,
-                corners,
-                glow_cfg: [
-                    glow_phase,
-                    sweep_a,
-                    if row.is_act { motion.glow_opacity } else { 0.0 },
-                    if row.is_act {
-                        motion.active_shadow_alpha
-                    } else {
-                        0.18
-                    },
-                ],
-                clip_fade: [row_op, scale_factor.max(1.0), 0.0, 0.0],
-            });
-
-            // Bubble text quads
-            let char_fades: Option<Vec<(f32, f32)>> = if row.is_act {
-                if let (MessageKind::Lyric, Some(li)) = (&msg.kind, msg.line_index) {
-                    let am = self.metrics_cache.get_or_build(
-                        li,
-                        &song.lines[li],
-                        atlas,
-                        row.font_sz,
-                        row.lh_px,
-                        max_text_w,
-                        row.px,
-                        row.py,
-                        scale_factor,
-                        style,
-                    );
-                    Some(am.chars.iter().map(|c| (c.reveal_time, c.fade_ms)).collect())
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
-
             let scaled_x = scale_x(bub_x);
             let scaled_y = scale_y(bub_y);
-            let mut text_col = cols.text;
-            text_col[3] *= row_op;
+            if let MessageKind::Emo { tile, .. } = msg.kind {
+                self.avatars_scratch.push(AvatarInstance {
+                    center_rad_op: [bx_phys + bw_phys * 0.5, by_phys + bh_phys * 0.5, bw_phys * 0.5, row_op],
+                    uv_rect: builtin_uv(tile, true),
+                    flags: [2., 0., 0., 1.],
+                    ..Default::default()
+                });
+            } else {
+                let r_big = 24.0 * cur_scale * scale_factor;
+                let r_tail = 6.0 * cur_scale * scale_factor;
+                let corners = if is_right {
+                    [r_big, r_big, r_tail, r_big] // tl, tr, br(tail), bl
+                } else {
+                    [r_big, r_big, r_big, r_tail] // tl, tr, br, bl(tail)
+                };
 
-            emit_bubble_text_quads(
-                &mut self.quads_scratch,
-                atlas,
-                &msg.text,
-                char_fades.as_deref(),
-                row.visible_chars,
-                scaled_x,
-                scaled_y,
-                row.px * cur_scale,
-                row.py * cur_scale,
-                row.font_sz * cur_scale,
-                row.lh_px * cur_scale,
-                max_text_w * cur_scale,
-                scale_factor,
-                style,
-                text_col,
-                t,
-            );
+                let glow_phase = if row.is_act && !static_mode {
+                    (t / motion.glow_duration.max(0.2)).fract()
+                } else {
+                    0.0
+                };
+                let sweep_a = if is_right {
+                    motion.glow_right_alpha
+                } else {
+                    motion.glow_left_alpha
+                };
 
-            // End-time stamp next to bubble (`me`)
-            if let (MessageKind::Lyric, Some(li)) = (&msg.kind, msg.line_index) {
+                self.bubbles_scratch.push(BubbleInstance {
+                    rect: [bx_phys, by_phys, bw_phys, bh_phys],
+                    fill_col: cols.bg,
+                    border_col: cols.border,
+                    corners,
+                    glow_cfg: [
+                        glow_phase,
+                        sweep_a,
+                        if row.is_act { motion.glow_opacity } else { 0.0 },
+                        if row.is_act {
+                            motion.active_shadow_alpha
+                        } else {
+                            0.18
+                        },
+                    ],
+                    clip_fade: [row_op, scale_factor.max(1.0), 0.0, 0.0],
+                });
+
+                // Bubble text quads
+                let char_fades: Option<Vec<(f32, f32)>> = if row.is_act {
+                    if let (MessageKind::Lyric, Some(li)) = (&msg.kind, msg.line_index) {
+                        let am = self.metrics_cache.get_or_build(
+                            li,
+                            &song.lines[li],
+                            atlas,
+                            row.font_sz,
+                            row.lh_px,
+                            max_text_w,
+                            row.px,
+                            row.py,
+                            scale_factor,
+                            style,
+                        );
+                        Some(am.chars.iter().map(|c| (c.reveal_time, c.fade_ms)).collect())
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+
+                let mut text_col = cols.text;
+                text_col[3] *= row_op;
+
+                emit_bubble_text_quads(
+                    &mut self.quads_scratch,
+                    atlas,
+                    &msg.text,
+                    char_fades.as_deref(),
+                    row.visible_chars,
+                    scaled_x,
+                    scaled_y,
+                    row.px * cur_scale,
+                    row.py * cur_scale,
+                    row.font_sz * cur_scale,
+                    row.lh_px * cur_scale,
+                    max_text_w * cur_scale,
+                    scale_factor,
+                    style,
+                    text_col,
+                    t,
+                );
+            }
+
+            // The timestamp belongs to the originating line, including reactions.
+            if let Some(li) = msg.line_index {
                 let ts_ready = if row.is_pass || t >= row.timestamp_ready {
                     true
                 } else {
@@ -1182,6 +1284,7 @@ impl UpstreamCappellaEngine {
         t: f32,
         options: MotionOptions,
         atlas: &mut GlyphAtlas,
+        quads: &QuadStage,
         has_custom_bg: bool,
         swap_is_srgb: bool,
     ) {
@@ -1214,6 +1317,7 @@ impl UpstreamCappellaEngine {
             &self.cpu.avatars_scratch,
             &self.cpu.quads_scratch,
             atlas,
+            quads,
             swap_is_srgb,
         );
     }

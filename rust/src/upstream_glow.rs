@@ -516,7 +516,7 @@ pub fn emit_word_quads_sheared(
         }
         let unit_css = font_css / g.bucket_px;
         let ox = (g.left + g.width * 0.5 - g.advance * 0.5) * unit_css;
-        let oy = (font_css * 0.32) - (g.top - g.height * 0.5) * unit_css;
+        let oy = (g.baseline - g.top + g.height * 0.5) * unit_css;
         let sheared_x = cx_local + ox - oy * shear;
         let (px_css, py_css) = word_tf.apply_point(sheared_x, oy);
         let unit_phys = unit_css * word_tf.scale * scale_factor;

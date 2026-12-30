@@ -3,6 +3,8 @@ use std::path::Path;
 
 #[path = "fonts/classic.rs"]
 pub(crate) mod classic;
+#[path = "fonts/shadow.rs"]
+pub(crate) mod shadow;
 
 use cosmic_text::{
     fontdb, Attrs, Buffer, CacheKey, Family, FontSystem, Metrics, Shaping, SwashCache,
@@ -17,6 +19,8 @@ pub enum FontStyleKind {
     SerifRegular,
     SansBold,
     SansRegular,
+    /// Rounded collage lettering, aligned to the Canvas middle baseline.
+    RoundedBold,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -35,6 +39,9 @@ pub struct AtlasGlyph {
     /// Placement relative to pen baseline origin in `bucket_px` units
     pub left: f32,
     pub top: f32,
+    /// Baseline relative to the centre of the line box for get_or_rasterize.
+    /// Pre-shaped runs already carry this offset in their own layout.
+    pub baseline: f32,
     pub width: f32,
     pub height: f32,
     pub advance: f32,
@@ -58,6 +65,7 @@ pub struct GlyphAtlas {
     serif_cjk_family: Option<String>,
     sans_cjk_family: Option<String>,
     sans_latin_family: Option<String>,
+    rounded_family: Option<&'static str>,
 }
 
 fn fnv1a_str(s: &str) -> u64 {
@@ -107,6 +115,8 @@ impl GlyphAtlas {
             #[cfg(windows)]
             ("C:/Windows/Fonts/msyhbd.ttc", true),
             #[cfg(windows)]
+            ("C:/Windows/Fonts/msyhl.ttc", true),
+            #[cfg(windows)]
             ("C:/Windows/Fonts/simsun.ttc", true),
             #[cfg(windows)]
             ("C:/Windows/Fonts/segoeui.ttf", true),
@@ -145,6 +155,12 @@ impl GlyphAtlas {
                 let _ = db.load_font_file(path);
             }
         }
+        // The Hanabi collage uses a different family stack from the song.
+        // Keep the optional Windows face out of the Classic/Sonnet profile.
+        #[cfg(windows)]
+        if imported {
+            let _ = db.load_font_file("C:/Windows/Fonts/YuGothB.ttc");
+        }
         // Fallback scan if empty
         if db.is_empty() {
             db.load_fonts_dir("/system/fonts");
@@ -152,6 +168,13 @@ impl GlyphAtlas {
             db.load_system_fonts();
         }
 
+        let rounded_family = [
+            "M PLUS Rounded 1c", "Zen Maru Gothic", "Kosugi Maru",
+            "Hiragino Maru Gothic ProN", "Arial Rounded MT Bold", "Yu Gothic UI",
+            "Meiryo UI", "Microsoft YaHei UI",
+        ].into_iter().find(|name| {
+            db.faces().any(|face| face.families.iter().any(|(s, _)| s == name))
+        });
         let mut serif_cjk_family: Option<String> = None;
         let mut sans_cjk_family: Option<String> = None;
         let mut sans_latin_family: Option<String> = None;
@@ -228,6 +251,7 @@ impl GlyphAtlas {
             serif_cjk_family,
             sans_cjk_family,
             sans_latin_family,
+            rounded_family,
         }
     }
 
@@ -276,8 +300,12 @@ impl GlyphAtlas {
             (false, true) => self.sans_cjk_family.as_deref().map_or(Family::SansSerif, Family::Name),
             (false, false) => self.sans_latin_family.as_deref().map_or(Family::SansSerif, Family::Name),
         };
+        let family = match (style, self.rounded_family) {
+            (FontStyleKind::RoundedBold, Some(name)) => Family::Name(name),
+            _ => family,
+        };
         let weight = match style {
-            FontStyleKind::SansBold | FontStyleKind::SerifBold => Weight::BOLD,
+            FontStyleKind::SansBold | FontStyleKind::SerifBold | FontStyleKind::RoundedBold => Weight::BOLD,
             FontStyleKind::SansRegular | FontStyleKind::SerifRegular => Weight::NORMAL,
         };
         let attrs = Attrs::new()
@@ -287,17 +315,30 @@ impl GlyphAtlas {
         buffer.shape_until_scroll(&mut self.font_system, false);
 
         let mut advance = bpx * 0.55;
+        let mut baseline = 0.0;
         let mut physical_key: Option<CacheKey> = None;
 
         if let Some(run) = buffer.layout_runs().next() {
             if let Some(glyph) = run.glyphs.first() {
                 advance = glyph.w.max(bpx * 0.22);
+                baseline = run.line_y - run.line_top - run.line_height * 0.5;
                 let phys = glyph.physical((0.0, 0.0), 1.0);
                 physical_key = Some(phys.cache_key);
             }
         }
 
-        let entry = self.rasterize_key(physical_key, bpx, advance, false).expect("legacy atlas permits eviction");
+        let mut entry = self.rasterize_key(physical_key, bpx, advance, false).expect("legacy atlas permits eviction");
+        if style == FontStyleKind::RoundedBold {
+            // The centre of a line box includes leading. Approximate Canvas
+            // 'middle' from the selected face, falling back for missing metrics.
+            if let Some(font) = physical_key.and_then(|k| self.font_system.get_font(k.font_id)) {
+                let x_height = font.as_swash().metrics(&[]).scale(bpx).x_height;
+                if x_height > 0.0 {
+                    baseline = x_height * 0.5;
+                }
+            }
+        }
+        entry.baseline = baseline;
         self.cache.insert(key, entry);
         entry
     }
@@ -310,6 +351,7 @@ impl GlyphAtlas {
             v1: 0.0,
             left: 0.0,
             top: 0.0,
+            baseline: 0.0,
             width: 0.0,
             height: 0.0,
             advance,
@@ -382,6 +424,11 @@ impl GlyphAtlas {
 
         Some(entry)
     }
+    /// The built-in sans stack puts CJK families before the Latin fallback.
+    pub(crate) fn theme_sans_family(&self) -> Option<&str> {
+        self.sans_cjk_family.as_deref().or(self.sans_latin_family.as_deref())
+    }
+
     pub fn family_for(&self, text: &str, serif: bool) -> Family<'_> {
         let is_cjk = text.chars().any(|c| {
             let u = c as u32;

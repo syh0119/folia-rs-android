@@ -49,6 +49,10 @@ impl GlyphAtlas {
         if self.classic.clear_next_frame { self.clear(); }
     }
 
+    pub(crate) fn classic_frame_overflowed(&self) -> bool {
+        self.classic.clear_next_frame
+    }
+
     pub(crate) fn classic_word(&mut self, text: &str, style: TextStyle) -> Arc<WordShape> {
         if let Some(shape) = self.classic.words.get(&style).and_then(|m| m.get(text)) {
             return Arc::clone(shape);
@@ -95,5 +99,39 @@ impl GlyphAtlas {
         };
         self.classic.glyphs.insert(key, entry);
         Some(entry)
+    }
+}
+
+// Reserve a second R8 rectangle for per-pixel pen arrival times. It has the same
+// lifetime as the paired glyph. Never evict glyphs already queued this frame.
+impl GlyphAtlas {
+    pub(crate) fn arrival_map(&mut self, w: u32, h: u32, data: &[u8]) -> Option<u32> {
+        self.bitmap_region(w,h,data)
+    }
+
+    /// Reserve a persistent R8 rectangle, valid until the next atlas epoch.
+    pub(crate) fn bitmap_region(&mut self, w: u32, h: u32, data: &[u8]) -> Option<u32> {
+        use super::ATLAS_SIZE;
+        if w == 0 || h == 0 || w+8 >= ATLAS_SIZE || h+8 >= ATLAS_SIZE || data.len() != (w*h) as usize { return None; }
+        if self.cursor_x + w + 4 >= ATLAS_SIZE {
+            self.cursor_x = 2;
+            self.cursor_y += self.row_h + 2;
+            self.row_h = 0;
+        }
+        if self.cursor_y + h + 4 >= ATLAS_SIZE {
+            self.classic.clear_next_frame = true;
+            return None;
+        }
+        let offset = (self.cursor_y+2)*ATLAS_SIZE + self.cursor_x+2;
+        for row in 0..h {
+            let dst = (offset + row*ATLAS_SIZE) as usize;
+            self.data[dst..dst+w as usize].copy_from_slice(&data[(row*w) as usize..((row+1)*w) as usize]);
+        }
+        self.dirty = true;
+        self.dirty_min_y = self.dirty_min_y.min(self.cursor_y);
+        self.dirty_max_y = self.dirty_max_y.max(self.cursor_y+h+4);
+        self.cursor_x += w+4;
+        self.row_h = self.row_h.max(h+4);
+        Some(offset)
     }
 }

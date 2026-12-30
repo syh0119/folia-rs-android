@@ -23,15 +23,27 @@ impl VocalRain {
     }
 
     pub fn update(&mut self, envelope: Option<&VocalEnvelope>, scene: &Arc<Scene>, size: [f32; 2]) {
-        let Some(envelope) = envelope.filter(|envelope| envelope.fps == 50 && !envelope.db.is_empty()) else {
+        let Some(envelope) =
+            envelope.filter(|envelope| envelope.fps == 50 && !envelope.db.is_empty())
+        else {
             self.key = None;
             self.scene = None;
             self.large.clear();
             self.levels.clear();
             return;
         };
-        let key = (envelope as *const VocalEnvelope as usize, envelope.db.len(), envelope.from, envelope.top.to_bits());
-        if self.key == Some(key) && self.scene.as_ref().is_some_and(|held| Arc::ptr_eq(held, scene)) {
+        let key = (
+            envelope as *const VocalEnvelope as usize,
+            envelope.db.len(),
+            envelope.from,
+            envelope.top.to_bits(),
+        );
+        if self.key == Some(key)
+            && self
+                .scene
+                .as_ref()
+                .is_some_and(|held| Arc::ptr_eq(held, scene))
+        {
             return;
         }
         self.key = Some(key);
@@ -41,7 +53,8 @@ impl VocalRain {
         self.levels = energies(envelope);
         self.large.clear();
         let start = f64::from(envelope.from) / f64::from(envelope.fps);
-        self.large.extend(scene.big.iter().filter(|hit| hit.t < start).cloned());
+        self.large
+            .extend(scene.big.iter().filter(|hit| hit.t < start).cloned());
         let mut random = Rng((scene.seed ^ 911).wrapping_mul(2654435761));
         for onset in &envelope.onsets {
             let Some(level) = self.level(i64::from(*onset)) else {
@@ -51,9 +64,13 @@ impl VocalRain {
                 continue;
             }
             let time = f64::from(*onset) / f64::from(envelope.fps);
-            let rect =
-                scene.lines.iter().find(|line| time >= line.t - 0.3 && time <= line.end + 1.0).map(|line| line.rect);
-            self.large.push(scene::rain_hit(time, rect, size, &mut random));
+            let rect = scene
+                .lines
+                .iter()
+                .find(|line| time >= line.t - 0.3 && time <= line.end + 1.0)
+                .map(|line| line.rect);
+            self.large
+                .push(scene::rain_hit(time, rect, size, &mut random));
         }
         self.large.sort_by(|left, right| left.t.total_cmp(&right.t));
     }
@@ -76,11 +93,22 @@ fn energies(envelope: &VocalEnvelope) -> Vec<f32> {
     let reach = (1.5 * f64::from(envelope.fps)).round() as usize;
     let floor = envelope.top - 28.0;
     let mut levels = vec![0.0; envelope.db.len()];
-    let mut window: Vec<f32> = envelope.db.iter().take(reach).copied().filter(|value| *value > floor).collect();
+    let mut window: Vec<f32> = envelope
+        .db
+        .iter()
+        .take(reach)
+        .copied()
+        .filter(|value| *value > floor)
+        .collect();
     window.sort_by(f32::total_cmp);
     for (index, value) in envelope.db.iter().copied().enumerate() {
         if index > 0 {
-            if let Some(value) = envelope.db.get(index + reach - 1).copied().filter(|value| *value > floor) {
+            if let Some(value) = envelope
+                .db
+                .get(index + reach - 1)
+                .copied()
+                .filter(|value| *value > floor)
+            {
                 let at = window.partition_point(|held| *held < value);
                 window.insert(at, value);
             }
@@ -126,10 +154,15 @@ impl DropsMotion {
         while index < 2 && radius > radii[index + 1] {
             index += 1;
         }
-        let fraction = ((radius - radii[index]) / (radii[index + 1] - radii[index])).clamp(0.0, 1.0);
+        let fraction =
+            ((radius - radii[index]) / (radii[index + 1] - radii[index])).clamp(0.0, 1.0);
         let free = ((radius - 2.5) / 3.5).clamp(0.0, 1.0);
-        let dx = (self.springs[index][0] + (self.springs[index + 1][0] - self.springs[index][0]) * fraction) * free;
-        let dy = (self.springs[index][1] + (self.springs[index + 1][1] - self.springs[index][1]) * fraction) * free;
+        let dx = (self.springs[index][0]
+            + (self.springs[index + 1][0] - self.springs[index][0]) * fraction)
+            * free;
+        let dy = (self.springs[index][1]
+            + (self.springs[index + 1][1] - self.springs[index][1]) * fraction)
+            * free;
         let stretch = ((dy.abs() - dx.abs() * 0.5) / radius.max(1.0) * 0.12).clamp(-0.25, 0.35);
         [dx, dy, stretch]
     }
@@ -196,7 +229,14 @@ struct Weed {
 }
 impl Default for Weed {
     fn default() -> Self {
-        Self { x: 0.0, velocity: 0.0, side: 1.0, carry: 0.0, history: [0.0; 19], head: 0 }
+        Self {
+            x: 0.0,
+            velocity: 0.0,
+            side: 1.0,
+            carry: 0.0,
+            history: [0.0; 19],
+            head: 0,
+        }
     }
 }
 impl Weed {
@@ -227,7 +267,6 @@ pub(super) struct Motion {
     drum_next: usize,
     drum_time: f64,
     last_bump: f64,
-    previous: Option<f64>,
     clock: f64,
     bumps: Vec<(f64, f64)>,
     trigger_serial: u64,
@@ -255,7 +294,6 @@ impl Default for Motion {
             drum_next: 0,
             drum_time: f64::NEG_INFINITY,
             last_bump: f64::NEG_INFINITY,
-            previous: None,
             clock: 0.0,
             bumps: Vec::with_capacity(16),
             trigger_serial: 0,
@@ -279,7 +317,7 @@ impl Motion {
     pub fn step(
         &mut self,
         mut input: crate::lumiere_upstream::core::SmartBeat<'_>,
-        time: f64,
+        clock: super::SceneClock,
         size: [f32; 2],
         values: &super::tuning::Values,
         palette: &super::palette::Palette,
@@ -288,24 +326,17 @@ impl Motion {
         if input.beats.is_none() {
             input.aqua_strength = [0.0; 4];
         }
-        let delta = self.previous.map_or(0.0, |previous| time - previous);
-        let jumped = !(0.0..=0.5).contains(&delta);
-        let dt = if jumped || paused { 0.0 } else { delta.min(0.1) };
-        // A paused seek repaints the new lyric location without firing events it crossed.
-        if paused && delta != 0.0 {
+        let time = clock.time;
+        let dt = f64::from(clock.elapsed);
+        // Beat cursors follow audio. A paused seek must not fire events it
+        // crossed, even if the jump was shorter than the usual seek threshold.
+        if paused && input.heard != self.beat_time {
             self.beats_key = None;
+        }
+        if paused && input.heard != self.drum_time {
             self.drums_key = None;
         }
-        self.previous = Some(time);
         self.clock += dt;
-        if jumped {
-            for burst in &mut self.bursts {
-                burst[1] += delta as f32;
-            }
-            if self.jelly.is_some() {
-                self.jelly = Some(super::aquarium::LiveJellies::at(time));
-            }
-        }
         let aquarium = values.behind == "aquarium";
         if self.aquarium != aquarium {
             self.aquarium = aquarium;
@@ -327,8 +358,11 @@ impl Motion {
         }
         let bump = f64::from(values.bump);
         let driven = input.drums.is_some() && !aquarium;
-        let kick =
-            if aquarium { 0.0 } else { self.drum_kick(input.drums, input.heard) * f64::from(input.bump_strength) };
+        let kick = if aquarium {
+            0.0
+        } else {
+            self.drum_kick(input.drums, input.heard) * f64::from(input.bump_strength)
+        };
         if kick > 0.0 && bump > 0.0 {
             self.bumps.push((self.clock, kick));
             self.trigger_serial = self.trigger_serial.wrapping_add(1);
@@ -348,14 +382,24 @@ impl Motion {
         if aquarium {
             self.beat_hits(input, time, size[0] / size[1]);
         }
-        let target = if input.aqua_strength[0] > 0.0 { 0.4 } else { 1.0 };
+        let target = if input.aqua_strength[0] > 0.0 {
+            0.4
+        } else {
+            1.0
+        };
         self.own += (target - self.own).signum() * (target - self.own).abs().min(dt * 0.6 / 1.5);
         self.jelly_pulse.age += dt;
         self.spot.age += dt;
-        let idle = if input.aqua_strength[1] > 0.0 { 0.0 } else { 1.0 };
+        let idle = if input.aqua_strength[1] > 0.0 {
+            0.0
+        } else {
+            1.0
+        };
         self.weed_idle += (idle - self.weed_idle) * (1.0 - (-dt / 0.6).exp());
         let jelly = if aquarium && (self.jelly.is_some() || input.aqua_strength[0] > 0.0) {
-            let jelly = self.jelly.get_or_insert_with(|| super::aquarium::LiveJellies::at(time));
+            let jelly = self
+                .jelly
+                .get_or_insert_with(|| super::aquarium::LiveJellies::at(time));
             Some(jelly.step(
                 time,
                 dt,
@@ -379,7 +423,12 @@ impl Motion {
         BeatFrame {
             drops: DropsMotion {
                 driven,
-                active: !self.bumps.is_empty() || self.springs.iter().flatten().any(|value| value.abs() > 0.001),
+                active: !self.bumps.is_empty()
+                    || self
+                        .springs
+                        .iter()
+                        .flatten()
+                        .any(|value| value.abs() > 0.001),
                 shift,
                 serial: self.trigger_serial,
                 trigger: self.trigger_amount,
@@ -398,12 +447,19 @@ impl Motion {
         }
     }
 
-    fn drum_kick(&mut self, drums: Option<&crate::lumiere_upstream::core::DrumHits>, time: f64) -> f64 {
+    fn drum_kick(
+        &mut self,
+        drums: Option<&crate::lumiere_upstream::core::DrumHits>,
+        time: f64,
+    ) -> f64 {
         let Some(drums) = drums else {
             self.drums_key = None;
             return 0.0;
         };
-        let key = (drums as *const crate::lumiere_upstream::core::DrumHits as usize, drums.times.len());
+        let key = (
+            drums as *const crate::lumiere_upstream::core::DrumHits as usize,
+            drums.times.len(),
+        );
         if self.drums_key != Some(key) || time < self.drum_time || time - self.drum_time > 0.5 {
             self.drums_key = Some(key);
             self.drum_time = time;
@@ -427,13 +483,21 @@ impl Motion {
         amount
     }
 
-    fn beat_hits(&mut self, input: crate::lumiere_upstream::core::SmartBeat<'_>, time: f64, aspect: f32) {
+    fn beat_hits(
+        &mut self,
+        input: crate::lumiere_upstream::core::SmartBeat<'_>,
+        time: f64,
+        aspect: f32,
+    ) {
         let Some(events) = input.beats else {
             self.beats_key = None;
             return;
         };
         let key = (events.as_ptr() as usize, events.len());
-        if self.beats_key != Some(key) || input.heard < self.beat_time || input.heard - self.beat_time > 0.5 {
+        if self.beats_key != Some(key)
+            || input.heard < self.beat_time
+            || input.heard - self.beat_time > 0.5
+        {
             self.beats_key = Some(key);
             self.beat_time = input.heard;
             self.beat_next = events.partition_point(|event| event.time <= input.heard);
@@ -450,13 +514,22 @@ impl Motion {
             let gain = f64::from(event.impact.unwrap_or(1.0).max(0.35));
             let [jelly, weed, bubble, spot] = input.aqua_strength.map(f64::from);
             if jelly > 0.0 {
-                self.jelly_pulse.hit(gain * jelly * if event.downbeat { 1.0 } else { 0.6 }, 0.07, 0.3);
+                self.jelly_pulse.hit(
+                    gain * jelly * if event.downbeat { 1.0 } else { 0.6 },
+                    0.07,
+                    0.3,
+                );
             }
             if weed > 0.0 {
-                self.weed.kick(gain * weed * if event.downbeat { 1.0 } else { 0.7 });
+                self.weed
+                    .kick(gain * weed * if event.downbeat { 1.0 } else { 0.7 });
             }
             if spot > 0.0 {
-                self.spot.hit((gain * spot * if event.downbeat { 1.0 } else { 0.7 }).min(1.5), 0.06, 0.25);
+                self.spot.hit(
+                    (gain * spot * if event.downbeat { 1.0 } else { 0.7 }).min(1.5),
+                    0.06,
+                    0.25,
+                );
             }
             if bubble > 0.0 {
                 let random = |value: f64| {
@@ -483,7 +556,8 @@ impl Motion {
             let current = shake(&self.bumps, time, bump);
             let next = shake(&self.bumps, time + STEP, bump);
             for axis in 0..2 {
-                let acceleration = -1.05 * (next[axis] - 2.0 * current[axis] + previous[axis]) / (STEP * STEP);
+                let acceleration =
+                    -1.05 * (next[axis] - 2.0 * current[axis] + previous[axis]) / (STEP * STEP);
                 for (index, frequency) in [11.0, 8.0, 5.5, 3.6].into_iter().enumerate() {
                     let omega = frequency * std::f64::consts::TAU;
                     let force = acceleration

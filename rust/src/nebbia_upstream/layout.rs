@@ -93,8 +93,15 @@ impl Timing {
     /// The latest line `i` may fog over while nothing needs its place.
     pub fn linger_at(self, spans: &[Span], i: usize) -> f64 {
         let fog = self.fog_at(spans, i);
-        let later = spans.get(i + LINGER_LINES).map_or(f64::INFINITY, |line| line.start) + self.hold;
-        fog.max((fog + LINGER_MAX).min(later).min(self.before_credits(&spans[i])))
+        let later = spans
+            .get(i + LINGER_LINES)
+            .map_or(f64::INFINITY, |line| line.start)
+            + self.hold;
+        fog.max(
+            (fog + LINGER_MAX)
+                .min(later)
+                .min(self.before_credits(&spans[i])),
+        )
     }
 }
 
@@ -155,9 +162,17 @@ struct Candidate {
 }
 
 /// Places every line. The same lyrics, size and tuning always return the same picture.
-pub fn song(lyrics: &Lyrics, width: f32, height: f32, font_scale: f32, tuning: &Values) -> Arc<Song> {
+pub fn song(
+    lyrics: &Lyrics,
+    width: f32,
+    height: f32,
+    font_scale: f32,
+    tuning: &Values,
+) -> Arc<Song> {
     let key = key_of(lyrics, width, height, font_scale);
-    let mut slot = cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut slot = cache()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     if let Some((held, song)) = slot.as_ref()
         && *held == key
     {
@@ -174,28 +189,38 @@ fn cache() -> &'static Mutex<Option<(u64, Arc<Song>)>> {
 }
 
 fn key_of(lyrics: &Lyrics, width: f32, height: f32, font_scale: f32) -> u64 {
-    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
-    let mix = |hash: &mut u64, value: u64| {
-        *hash = hash.wrapping_mul(0x0000_0100_0000_01b3).wrapping_add(value);
-    };
-    mix(&mut hash, width.to_bits().into());
-    mix(&mut hash, height.to_bits().into());
-    mix(&mut hash, font_scale.to_bits().into());
-    mix(&mut hash, 0); // Android uses the fixed upstream default tuning fingerprint.
-    mix(&mut hash, super::ink::strokes_epoch());
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut hash = DefaultHasher::new();
+    // This is a layout cache key only. Keep the composition seed text-based.
+    (width.to_bits(), height.to_bits(), font_scale.to_bits()).hash(&mut hash);
+    super::ink::strokes_epoch().hash(&mut hash);
+    lyrics.title.hash(&mut hash);
+    lyrics.artist.hash(&mut hash);
     for line in &lyrics.lines {
-        mix(&mut hash, line.start.to_bits());
-        mix(&mut hash, line.end.to_bits());
-        for unit in line.text.encode_utf16() {
-            mix(&mut hash, u64::from(unit));
+        (line.start.to_bits(), line.end.to_bits(), &line.text, line.words.len()).hash(&mut hash);
+        for word in &line.words {
+            (word.start.to_bits(), word.end.to_bits(), &word.text).hash(&mut hash);
         }
     }
-    let title = lyrics.title.as_deref().unwrap_or("");
-    let artist = lyrics.artist.as_deref().unwrap_or("");
-    for unit in title.encode_utf16().chain(artist.encode_utf16()) {
-        mix(&mut hash, u64::from(unit));
-    }
-    hash
+    hash.finish()
+}
+
+#[test]
+fn retiming_a_word_updates_handwriting_with_unchanged_line_bounds() {
+    use crate::lumiere_upstream::core::Word;
+    let mut lyrics = Lyrics {
+        lines: vec![Line {
+            text: "Rain".into(), start: 1., end: 4.,
+            words: vec![Word { text: "Rain".into(), start: 1., end: 3. }],
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let first = song(&lyrics, 960., 540., 1., &Values::default());
+    lyrics.lines[0].words[0].start = 2.;
+    let next = song(&lyrics, 960., 540., 1., &Values::default());
+    assert_eq!(first.chars[0].t, 1.);
+    assert_eq!(next.chars[0].t, 2.);
 }
 
 fn build(lyrics: &Lyrics, width: f32, height: f32, font_scale: f32, tuning: &Values) -> Song {
@@ -218,7 +243,10 @@ fn build(lyrics: &Lyrics, width: f32, height: f32, font_scale: f32, tuning: &Val
     let timing = Timing {
         hold: f64::from(tuning.hold),
         refog: f64::from(tuning.refog).max(0.5),
-        credits_at: spans.iter().find(|span| span.credits).map_or(f64::INFINITY, |span| span.start),
+        credits_at: spans
+            .iter()
+            .find(|span| span.credits)
+            .map_or(f64::INFINITY, |span| span.start),
     };
     let mut placed_busy: Vec<(Box, f64, f64, f64)> = Vec::new();
     let mut recent: Vec<&'static str> = Vec::new();
@@ -243,7 +271,12 @@ fn build(lyrics: &Lyrics, width: f32, height: f32, font_scale: f32, tuning: &Val
         let fade = timing.fade_of(spans[index].fingers);
         let fog = timing.fog_at(&spans, index);
         let until = fog + fade;
-        placed_busy.push((chosen.rect, until, fog, until.max(timing.linger_at(&spans, index) + fade)));
+        placed_busy.push((
+            chosen.rect,
+            until,
+            fog,
+            until.max(timing.linger_at(&spans, index) + fade),
+        ));
         recent.push(chosen.name);
         if recent.len() > 3 {
             recent.remove(0);
@@ -255,26 +288,60 @@ fn build(lyrics: &Lyrics, width: f32, height: f32, font_scale: f32, tuning: &Val
         let mut items: Vec<&Placed> = chosen.items.iter().collect();
         items.sort_by_key(|item| item.k);
         for item in items {
-            let Some(ch) = source.chars.get(item.k).copied() else { continue };
-            let (t, d) = source.times.get(item.k).copied().unwrap_or((source.start, 0.0));
+            let Some(ch) = source.chars.get(item.k).copied() else {
+                continue;
+            };
+            let (t, d) = source
+                .times
+                .get(item.k)
+                .copied()
+                .unwrap_or((source.start, 0.0));
             let s = item.s * if wide(ch) { 1.0 } else { 1.15 };
-            let lead = source.words.iter().any(|word| word.first() == Some(&item.k));
-            chars.push(Laid { line: index, ch, x: item.x, y: item.y, s, rot: item.rot, t, d, lead });
+            let lead = source
+                .words
+                .iter()
+                .any(|word| word.first() == Some(&item.k));
+            chars.push(Laid {
+                line: index,
+                ch,
+                x: item.x,
+                y: item.y,
+                s,
+                rot: item.rot,
+                t,
+                d,
+                lead,
+            });
         }
     }
-    Song { chars, spans, timing, seed }
+    Song {
+        chars,
+        spans,
+        timing,
+        seed,
+    }
 }
 
 /// The original `lineModeOf`: the only fade style, or a coin per line when both are on.
 fn fingers_line(fades: &[String], index: usize, seed: u32) -> bool {
     match fades {
         [only] => only == "fingers",
-        _ => Rng(seed.wrapping_add((index as u32).wrapping_mul(977)).wrapping_add(3)).next() >= 0.5,
+        _ => {
+            Rng(seed
+                .wrapping_add((index as u32).wrapping_mul(977))
+                .wrapping_add(3))
+            .next()
+                >= 0.5
+        }
     }
 }
 
 fn song_seed(lyrics: &Lyrics) -> u32 {
-    let text: Vec<char> = lyrics.lines.iter().flat_map(|line| line.text.chars()).collect();
+    let text: Vec<char> = lyrics
+        .lines
+        .iter()
+        .flat_map(|line| line.text.chars())
+        .collect();
     hash_text(&text)
 }
 
@@ -308,16 +375,29 @@ fn choose(job: Choose<'_>) -> Option<Candidate> {
     let fast = visible > 0 && (source.end - source.start) / (visible as f64) < 0.22;
     let roles = roles_of(source);
     if source.credits {
-        let screen = Screen { w, h, s_min, s_max, margin_x, margin_y };
+        let screen = Screen {
+            w,
+            h,
+            s_min,
+            s_max,
+            margin_x,
+            margin_y,
+        };
         return credits_candidate(source, &roles, screen, job.title_box);
     }
-    let scales = if fast { [HERO_FAST, SEMI_FAST, SUPPORT, PARTICLE_FAST] } else { [HERO, SEMI, SUPPORT, PARTICLE] };
+    let scales = if fast {
+        [HERO_FAST, SEMI_FAST, SUPPORT, PARTICLE_FAST]
+    } else {
+        [HERO, SEMI, SUPPORT, PARTICLE]
+    };
     let mut best: Option<Candidate> = None;
     for max_blocks in [5, 7] {
         let blocks = make_blocks(source, &roles, scales, max_blocks);
         let hero = blocks.iter().position(|block| block.role == 0).unwrap_or(0);
         for name in job.layouts {
-            let Some(composed) = compose(name, &blocks, source, hero) else { continue };
+            let Some(composed) = compose(name, &blocks, source, hero) else {
+                continue;
+            };
             if composed.items.is_empty() {
                 continue;
             }
@@ -358,7 +438,14 @@ fn choose(job: Choose<'_>) -> Option<Candidate> {
             }
         }
     }
-    let screen = Screen { w, h, s_min, s_max, margin_x, margin_y };
+    let screen = Screen {
+        w,
+        h,
+        s_min,
+        s_max,
+        margin_x,
+        margin_y,
+    };
     best.or_else(|| fallback(source, &roles, screen))
 }
 
@@ -387,11 +474,27 @@ fn consider_places(best: &mut Option<Candidate>, place: Place<'_>) {
     let source = place.job.source;
     for fx in [0.5_f32, 0.3, 0.7] {
         for fy in [0.25_f32, 0.42, 0.58, 0.75] {
-            let cx = (fx * place.w).clamp(place.margin_x + bw / 2.0, place.w - place.margin_x - bw / 2.0);
-            let cy = (fy * place.h).clamp(place.margin_y + bh / 2.0, place.h - place.margin_y - bh / 2.0);
-            let rect = Box { x0: cx - bw / 2.0, x1: cx + bw / 2.0, y0: cy - bh / 2.0, y1: cy + bh / 2.0 };
+            let cx = (fx * place.w).clamp(
+                place.margin_x + bw / 2.0,
+                place.w - place.margin_x - bw / 2.0,
+            );
+            let cy = (fy * place.h).clamp(
+                place.margin_y + bh / 2.0,
+                place.h - place.margin_y - bh / 2.0,
+            );
+            let rect = Box {
+                x0: cx - bw / 2.0,
+                x1: cx + bw / 2.0,
+                y0: cy - bh / 2.0,
+                y1: cy + bh / 2.0,
+            };
             let pad = place.s * 0.3;
-            let padded = Box { x0: rect.x0 - pad, x1: rect.x1 + pad, y0: rect.y0 - pad, y1: rect.y1 + pad };
+            let padded = Box {
+                x0: rect.x0 - pad,
+                x1: rect.x1 + pad,
+                y0: rect.y0 - pad,
+                y1: rect.y1 + pad,
+            };
             let mut score = overlap_score(place.job, padded, bw * bh, source.start);
             score -= place.s / place.h * 100.0;
             if place.s < place.s_min {
@@ -405,7 +508,12 @@ fn consider_places(best: &mut Option<Candidate>, place: Place<'_>) {
             if place.max_blocks == 7 && place.blocks_len <= 5 {
                 score += 100.0;
             }
-            if let Some(rep) = place.job.recent.iter().rposition(|name| *name == place.name) {
+            if let Some(rep) = place
+                .job
+                .recent
+                .iter()
+                .rposition(|name| *name == place.name)
+            {
                 let age = place.job.recent.len() - 1 - rep;
                 score += [18.0, 9.0, 4.0][age.min(2)];
             }
@@ -421,7 +529,15 @@ fn consider_places(best: &mut Option<Candidate>, place: Place<'_>) {
                 *best = Some(Candidate {
                     score,
                     name: name_of(place.name),
-                    items: screen_items(&place.composed.items, place.bb, place.s, cx, cy, place.job.jitter, place.rng),
+                    items: screen_items(
+                        &place.composed.items,
+                        place.bb,
+                        place.s,
+                        cx,
+                        cy,
+                        place.job.jitter,
+                        place.rng,
+                    ),
                     cx,
                     cy,
                     rect,
@@ -450,7 +566,15 @@ fn overlap_score(job: &Choose<'_>, padded: Box, area: f32, start: f64) -> f32 {
     score
 }
 
-fn screen_items(items: &[Placed], bb: Box, s: f32, cx: f32, cy: f32, jitter: f32, rng: &mut Rng) -> Vec<Placed> {
+fn screen_items(
+    items: &[Placed],
+    bb: Box,
+    s: f32,
+    cx: f32,
+    cy: f32,
+    jitter: f32,
+    rng: &mut Rng,
+) -> Vec<Placed> {
     let mid_x = (bb.x0 + bb.x1) / 2.0;
     let mid_y = (bb.y0 + bb.y1) / 2.0;
     let tilt = (rng.next() as f32 - 0.5) * 0.04 * jitter;
@@ -481,14 +605,23 @@ struct Screen {
 }
 
 fn fallback(source: &Source, roles: &[u8], screen: Screen) -> Option<Candidate> {
-    let Screen { w, h, s_min: _, s_max, margin_x, margin_y } = screen;
+    let Screen {
+        w,
+        h,
+        s_min: _,
+        s_max,
+        margin_x,
+        margin_y,
+    } = screen;
     let scales = [HERO_FAST, SEMI_FAST, SUPPORT, PARTICLE_FAST];
     let blocks = make_blocks(source, roles, scales, 9);
     let composed = compose("lines3", &blocks, source, 0)
         .or_else(|| compose("lines2", &blocks, source, 0))
         .or_else(|| compose("ribbon", &blocks, source, 0))?;
     let (bb, bb_w, bb_h) = bounds(&composed.items);
-    let s = s_max.min((w - margin_x * 2.0) / bb_w).min((h - margin_y * 2.0) / bb_h);
+    let s = s_max
+        .min((w - margin_x * 2.0) / bb_w)
+        .min((h - margin_y * 2.0) / bb_h);
     let mut rng = Rng(hash_text(&source.chars));
     Some(Candidate {
         score: 0.0,
@@ -505,17 +638,39 @@ fn fallback(source: &Source, roles: &[u8], screen: Screen) -> Option<Candidate> 
     })
 }
 
-fn credits_candidate(source: &Source, roles: &[u8], screen: Screen, title_box: Option<Box>) -> Option<Candidate> {
-    let Screen { w, h, s_min, s_max, margin_x, margin_y: _ } = screen;
+fn credits_candidate(
+    source: &Source,
+    roles: &[u8],
+    screen: Screen,
+    title_box: Option<Box>,
+) -> Option<Candidate> {
+    let Screen {
+        w,
+        h,
+        s_min,
+        s_max,
+        margin_x,
+        margin_y: _,
+    } = screen;
     let scales = [SUPPORT, SUPPORT, SUPPORT, SUPPORT];
     let blocks = make_blocks(source, roles, scales, 9);
     let wide = compose("ribbon", &blocks, source, 0)?;
     let (_one_bb, one_w, _) = bounds(&wide.items);
     let fits = (s_max * 1.15).min((w - margin_x * 2.0) * 0.8 / one_w) >= s_min;
-    let composed = if fits { wide } else { compose("lines2", &blocks, source, 0).unwrap_or(wide) };
+    let composed = if fits {
+        wide
+    } else {
+        compose("lines2", &blocks, source, 0).unwrap_or(wide)
+    };
     let (bb, bb_w, bb_h) = bounds(&composed.items);
-    let cap = if title_box.is_none() { s_max * 1.15 } else { s_max * 0.55 };
-    let s = cap.min((w - margin_x * 2.0) * 0.8 / bb_w).min(h * 0.32 / bb_h);
+    let cap = if title_box.is_none() {
+        s_max * 1.15
+    } else {
+        s_max * 0.55
+    };
+    let s = cap
+        .min((w - margin_x * 2.0) * 0.8 / bb_w)
+        .min(h * 0.32 / bb_h);
     let bw = bb_w * s;
     let bh = bb_h * s;
     let cy = match title_box {
@@ -529,7 +684,12 @@ fn credits_candidate(source: &Source, roles: &[u8], screen: Screen, title_box: O
         items: screen_items(&composed.items, bb, s, w / 2.0, cy, 0.2, &mut rng),
         cx: w / 2.0,
         cy,
-        rect: Box { x0: w / 2.0 - bw / 2.0, x1: w / 2.0 + bw / 2.0, y0: cy - bh / 2.0, y1: cy + bh / 2.0 },
+        rect: Box {
+            x0: w / 2.0 - bw / 2.0,
+            x1: w / 2.0 + bw / 2.0,
+            y0: cy - bh / 2.0,
+            y1: cy + bh / 2.0,
+        },
     })
 }
 
@@ -563,7 +723,11 @@ fn name_of(name: &str) -> &'static str {
 }
 
 fn compose(name: &str, blocks: &[Block], source: &Source, hero: usize) -> Option<Composed> {
-    let ctx = Ctx { blocks, chars: &source.chars, hero };
+    let ctx = Ctx {
+        blocks,
+        chars: &source.chars,
+        hero,
+    };
     match name {
         "lines2" => lines2(&ctx),
         "lines3" => lines3(&ctx),
@@ -616,8 +780,9 @@ fn lines3(ctx: &Ctx<'_>) -> Option<Composed> {
     let mut acc = 0.0;
     for (i, width) in widths.iter().enumerate() {
         let last = rows.last().is_some_and(|row| !row.is_empty());
-        let need =
-            last && rows.len() < 3 && (acc + width / 2.0 > total / 3.0 * rows.len() as f32 || n - i <= 3 - rows.len());
+        let need = last
+            && rows.len() < 3
+            && (acc + width / 2.0 > total / 3.0 * rows.len() as f32 || n - i <= 3 - rows.len());
         if need {
             rows.push(Vec::new());
         }
@@ -626,7 +791,11 @@ fn lines3(ctx: &Ctx<'_>) -> Option<Composed> {
         }
         acc += width;
     }
-    if rows.len() == 3 { Some(flow_rows(ctx, &rows, &[-0.14, 0.1, -0.04])) } else { None }
+    if rows.len() == 3 {
+        Some(flow_rows(ctx, &rows, &[-0.14, 0.1, -0.04]))
+    } else {
+        None
+    }
 }
 
 fn cross(ctx: &Ctx<'_>) -> Option<Composed> {
@@ -647,7 +816,12 @@ fn cross(ctx: &Ctx<'_>) -> Option<Composed> {
     let mut x = -hero.w / 2.0 - STACK;
     for i in (top..h).rev() {
         let block = measure(ctx, i, false);
-        emit(&block, x - block.w / 2.0, (hero.h - block.h) / 2.0, &mut out);
+        emit(
+            &block,
+            x - block.w / 2.0,
+            (hero.h - block.h) / 2.0,
+            &mut out,
+        );
         x -= block.w + FLOW;
     }
     let mut y = -hero.h / 2.0 - STACK;
@@ -660,7 +834,12 @@ fn cross(ctx: &Ctx<'_>) -> Option<Composed> {
     x = hero.w / 2.0 + STACK;
     for i in (h + 1)..=(h + right) {
         let block = measure(ctx, i, false);
-        emit(&block, x + block.w / 2.0, (hero.h - block.h) / 2.0, &mut out);
+        emit(
+            &block,
+            x + block.w / 2.0,
+            (hero.h - block.h) / 2.0,
+            &mut out,
+        );
         x += block.w + FLOW;
     }
     y = hero.h / 2.0 + STACK;
@@ -688,7 +867,14 @@ fn pillar(ctx: &Ctx<'_>) -> Option<Composed> {
     Some(Composed { items: out, turned })
 }
 
-fn side(ctx: &Ctx<'_>, from: usize, to: usize, dir: f32, hero: &Measured, out: &mut Vec<Placed>) -> i32 {
+fn side(
+    ctx: &Ctx<'_>,
+    from: usize,
+    to: usize,
+    dir: f32,
+    hero: &Measured,
+    out: &mut Vec<Placed>,
+) -> i32 {
     let mut turned = 0;
     let mut cols: Vec<Vec<Measured>> = vec![Vec::new()];
     let top = -hero.h / 2.0 + 0.15;
@@ -705,10 +891,18 @@ fn side(ctx: &Ctx<'_>, from: usize, to: usize, dir: f32, hero: &Measured, out: &
         if let Some(col) = cols.last_mut() {
             col.push(block);
         }
-        y += cols.last().and_then(|col| col.last()).map_or(0.0, |block| block.h) + STACK;
+        y += cols
+            .last()
+            .and_then(|col| col.last())
+            .map_or(0.0, |block| block.h)
+            + STACK;
         i += step;
     }
-    let order: Vec<usize> = if dir > 0.0 { (0..cols.len()).collect() } else { (0..cols.len()).rev().collect() };
+    let order: Vec<usize> = if dir > 0.0 {
+        (0..cols.len()).collect()
+    } else {
+        (0..cols.len()).rev().collect()
+    };
     let mut col_x = dir * (hero.w / 2.0 + FLOW);
     for index in order {
         y = top;
@@ -738,7 +932,12 @@ fn header(ctx: &Ctx<'_>) -> Option<Composed> {
         let mut x = -row_w / 2.0;
         let y = -hero.h / 2.0 - STACK - row_h / 2.0;
         for block in &row {
-            emit(block, x + block.w / 2.0, y + (row_h - block.h) / 2.0, &mut out);
+            emit(
+                block,
+                x + block.w / 2.0,
+                y + (row_h - block.h) / 2.0,
+                &mut out,
+            );
             x += block.w + FLOW;
         }
     }
@@ -748,16 +947,28 @@ fn header(ctx: &Ctx<'_>) -> Option<Composed> {
     let mut i = h + 1;
     while i < n {
         let a = measure(ctx, i, false);
-        let b = if i + 1 < n { Some(measure(ctx, i + 1, false)) } else { None };
+        let b = if i + 1 < n {
+            Some(measure(ctx, i + 1, false))
+        } else {
+            None
+        };
         let rh = a.h.max(b.as_ref().map_or(0.0, |block| block.h));
         emit(&a, left - a.w / 2.0, y + rh - a.h / 2.0, &mut out);
         if let Some(block) = &b {
-            emit(block, right + block.w / 2.0, y + rh - block.h / 2.0, &mut out);
+            emit(
+                block,
+                right + block.w / 2.0,
+                y + rh - block.h / 2.0,
+                &mut out,
+            );
         }
         y += rh + STACK;
         i += 2;
     }
-    Some(Composed { items: out, turned: 0 })
+    Some(Composed {
+        items: out,
+        turned: 0,
+    })
 }
 
 fn badge(ctx: &Ctx<'_>) -> Option<Composed> {
@@ -768,7 +979,11 @@ fn badge(ctx: &Ctx<'_>) -> Option<Composed> {
     let mut out = Vec::new();
     let hero = measure(ctx, 0, true);
     let rest: Vec<Measured> = (1..n).map(|i| measure(ctx, i, false)).collect();
-    let col_w = rest.iter().map(|block| block.w).fold(0.0, f32::max).max(hero.h * 0.9);
+    let col_w = rest
+        .iter()
+        .map(|block| block.w)
+        .fold(0.0, f32::max)
+        .max(hero.h * 0.9);
     emit(&hero, hero.w / 2.0, hero.h / 2.0, &mut out);
     let mut x = hero.w + FLOW;
     let mut y = 0.0;
@@ -784,22 +999,38 @@ fn badge(ctx: &Ctx<'_>) -> Option<Composed> {
         x += block.w + FLOW;
         row_h = row_h.max(block.h);
     }
-    Some(Composed { items: out, turned: i32::from(hero.items.iter().any(|item| item.rot != 0.0)) })
+    Some(Composed {
+        items: out,
+        turned: i32::from(hero.items.iter().any(|item| item.rot != 0.0)),
+    })
 }
 
 fn columns(ctx: &Ctx<'_>) -> Option<Composed> {
     let n = ctx.blocks.len();
-    if !(2..=5).contains(&n) || ctx.blocks.iter().any(|block| block.words.iter().any(|word| !word.cjk)) {
+    if !(2..=5).contains(&n)
+        || ctx
+            .blocks
+            .iter()
+            .any(|block| block.words.iter().any(|word| !word.cjk))
+    {
         return None;
     }
     let mut out = Vec::new();
     let mut x = 0.0;
     for i in 0..n {
         let block = measure(ctx, i, true);
-        emit(&block, x + block.w / 2.0, block.h / 2.0 + (i % 2) as f32 * 0.5, &mut out);
+        emit(
+            &block,
+            x + block.w / 2.0,
+            block.h / 2.0 + (i % 2) as f32 * 0.5,
+            &mut out,
+        );
         x += block.w + STACK;
     }
-    Some(Composed { items: out, turned: 0 })
+    Some(Composed {
+        items: out,
+        turned: 0,
+    })
 }
 
 fn orbit(ctx: &Ctx<'_>) -> Option<Composed> {
@@ -811,7 +1042,12 @@ fn orbit(ctx: &Ctx<'_>) -> Option<Composed> {
     let mut out = Vec::new();
     let hero = measure(ctx, h, false);
     emit(&hero, 0.0, 0.0, &mut out);
-    let mut rects = vec![Box { x0: -hero.w / 2.0, x1: hero.w / 2.0, y0: -hero.h / 2.0, y1: hero.h / 2.0 }];
+    let mut rects = vec![Box {
+        x0: -hero.w / 2.0,
+        x1: hero.w / 2.0,
+        y0: -hero.h / 2.0,
+        y1: hero.h / 2.0,
+    }];
     let mut angle = -std::f32::consts::PI * 0.75;
     let mut turned = 0;
     let base = (hero.w * hero.w + hero.h * hero.h).sqrt() / 2.0 + STACK;
@@ -827,8 +1063,12 @@ fn orbit(ctx: &Ctx<'_>) -> Option<Composed> {
             let block = measure(ctx, i, vertical);
             let cx = aim.cos() * radius * 1.25;
             let cy = aim.sin() * radius * 0.8;
-            let rect =
-                Box { x0: cx - block.w / 2.0, x1: cx + block.w / 2.0, y0: cy - block.h / 2.0, y1: cy + block.h / 2.0 };
+            let rect = Box {
+                x0: cx - block.w / 2.0,
+                x1: cx + block.w / 2.0,
+                y0: cy - block.h / 2.0,
+                y1: cy + block.h / 2.0,
+            };
             if rects.iter().all(|held| separate(*held, rect) >= FLOW) {
                 placed = Some((block, rect));
                 break;
@@ -841,18 +1081,27 @@ fn orbit(ctx: &Ctx<'_>) -> Option<Composed> {
         let (block, rect) = placed?;
         rects.push(rect);
         turned += i32::from(block.items.iter().any(|item| item.rot != 0.0));
-        emit(&block, (rect.x0 + rect.x1) / 2.0, (rect.y0 + rect.y1) / 2.0, &mut out);
+        emit(
+            &block,
+            (rect.x0 + rect.x1) / 2.0,
+            (rect.y0 + rect.y1) / 2.0,
+            &mut out,
+        );
         angle = aim + 0.5;
     }
     Some(Composed { items: out, turned })
 }
 
 fn flow_rows(ctx: &Ctx<'_>, rows: &[Vec<usize>], shifts: &[f32]) -> Composed {
-    let measured: Vec<Vec<Measured>> =
-        rows.iter().map(|row| row.iter().map(|i| measure(ctx, *i, false)).collect()).collect();
+    let measured: Vec<Vec<Measured>> = rows
+        .iter()
+        .map(|row| row.iter().map(|i| measure(ctx, *i, false)).collect())
+        .collect();
     let widths: Vec<f32> = measured
         .iter()
-        .map(|row| row.iter().map(|block| block.w).sum::<f32>() + FLOW * row.len().saturating_sub(1) as f32)
+        .map(|row| {
+            row.iter().map(|block| block.w).sum::<f32>() + FLOW * row.len().saturating_sub(1) as f32
+        })
         .collect();
     let widest = widths.iter().copied().fold(0.0, f32::max);
     let mut out = Vec::new();
@@ -866,12 +1115,20 @@ fn flow_rows(ctx: &Ctx<'_>, rows: &[Vec<usize>], shifts: &[f32]) -> Composed {
         }
         y += rh + STACK;
     }
-    Composed { items: out, turned: 0 }
+    Composed {
+        items: out,
+        turned: 0,
+    }
 }
 
 fn measure(ctx: &Ctx<'_>, index: usize, vertical: bool) -> Measured {
     let Some(block) = ctx.blocks.get(index) else {
-        return Measured { vertical, items: Vec::new(), w: 0.0, h: 0.0 };
+        return Measured {
+            vertical,
+            items: Vec::new(),
+            w: 0.0,
+            h: 0.0,
+        };
     };
     let mut items = Vec::new();
     let mut pen = 0.0;
@@ -885,18 +1142,47 @@ fn measure(ctx: &Ctx<'_>, index: usize, vertical: bool) -> Measured {
         for &k in &word.idx {
             let ch = ctx.chars.get(k).copied().unwrap_or(' ');
             let vert_cjk = vertical && word.cjk;
-            let advance = if vert_cjk { if punct(ch) { 0.55 } else { 1.02 } } else { advance_of(ch) };
-            let rot = if vertical && (!word.cjk || turns(ch)) { std::f32::consts::FRAC_PI_2 } else { 0.0 };
-            let s = word.scale * if word.cjk { complex_scale(ch, word.scale) } else { 1.0 };
-            items.push(MeasureItem { k, off: pen + advance * s / 2.0, s, rot, punct: vert_cjk && punct(ch) });
+            let advance = if vert_cjk {
+                if punct(ch) { 0.55 } else { 1.02 }
+            } else {
+                advance_of(ch)
+            };
+            let rot = if vertical && (!word.cjk || turns(ch)) {
+                std::f32::consts::FRAC_PI_2
+            } else {
+                0.0
+            };
+            let s = word.scale
+                * if word.cjk {
+                    complex_scale(ch, word.scale)
+                } else {
+                    1.0
+                };
+            items.push(MeasureItem {
+                k,
+                off: pen + advance * s / 2.0,
+                s,
+                rot,
+                punct: vert_cjk && punct(ch),
+            });
             pen += advance * s;
             thick = thick.max(s);
         }
     }
     if vertical {
-        Measured { vertical, items, w: thick, h: pen }
+        Measured {
+            vertical,
+            items,
+            w: thick,
+            h: pen,
+        }
     } else {
-        Measured { vertical, items, w: pen, h: thick }
+        Measured {
+            vertical,
+            items,
+            w: pen,
+            h: thick,
+        }
     }
 }
 
@@ -905,7 +1191,13 @@ fn emit(block: &Measured, cx: f32, cy: f32, out: &mut Vec<Placed>) {
         if block.vertical {
             let x = cx + if item.punct { item.s * 0.3 } else { 0.0 };
             let y = cy - block.h / 2.0 + item.off - if item.punct { item.s * 0.2 } else { 0.0 };
-            out.push(Placed { k: item.k, x, y, s: item.s, rot: item.rot });
+            out.push(Placed {
+                k: item.k,
+                x,
+                y,
+                s: item.s,
+                rot: item.rot,
+            });
         } else {
             out.push(Placed {
                 k: item.k,
@@ -922,15 +1214,30 @@ fn make_blocks(source: &Source, roles: &[u8], scales: [f32; 4], max_blocks: usiz
     let mut blocks: Vec<Block> = Vec::new();
     for (i, word) in source.words.iter().enumerate() {
         let role = roles.get(i).copied().unwrap_or(2);
-        let cjk = word.iter().all(|k| source.chars.get(*k).is_some_and(|ch| cjk(*ch) || punct(*ch)));
-        let owned = Word { idx: word.clone(), scale: scales.get(role as usize).copied().unwrap_or(SUPPORT), cjk };
-        let merge = role == 3 && blocks.last().is_some_and(|block| block.role != 0 && block.role != 1);
+        let cjk = word.iter().all(|k| {
+            source
+                .chars
+                .get(*k)
+                .is_some_and(|ch| cjk(*ch) || punct(*ch))
+        });
+        let owned = Word {
+            idx: word.clone(),
+            scale: scales.get(role as usize).copied().unwrap_or(SUPPORT),
+            cjk,
+        };
+        let merge = role == 3
+            && blocks
+                .last()
+                .is_some_and(|block| block.role != 0 && block.role != 1);
         if merge {
             if let Some(last) = blocks.last_mut() {
                 last.words.push(owned);
             }
         } else {
-            blocks.push(Block { role, words: vec![owned] });
+            blocks.push(Block {
+                role,
+                words: vec![owned],
+            });
         }
     }
     while blocks.len() > max_blocks {
@@ -961,7 +1268,11 @@ fn block_len(block: &Block) -> usize {
 }
 
 fn roles_of(source: &Source) -> Vec<u8> {
-    let scores: Vec<f32> = source.words.iter().map(|word| score(source, word)).collect();
+    let scores: Vec<f32> = source
+        .words
+        .iter()
+        .map(|word| score(source, word))
+        .collect();
     let mut hero = 0;
     for (i, score) in scores.iter().enumerate() {
         if *score > scores[hero] {
@@ -971,7 +1282,11 @@ fn roles_of(source: &Source) -> Vec<u8> {
     let mut semi = None;
     if source.words.len() >= 4 {
         for (i, word) in source.words.iter().enumerate() {
-            if i == hero || i.abs_diff(hero) < 2 || word.len() < 2 || scores[i] < scores[hero] * 0.35 {
+            if i == hero
+                || i.abs_diff(hero) < 2
+                || word.len() < 2
+                || scores[i] < scores[hero] * 0.35
+            {
                 continue;
             }
             if semi.is_none_or(|held: usize| scores[i] > scores[held]) {
@@ -999,9 +1314,14 @@ fn roles_of(source: &Source) -> Vec<u8> {
 
 /// Sonnet's score: characters (at most 8) x 14 plus how long the word is sung (at most 2.5 s) x 18.
 fn score(source: &Source, word: &[usize]) -> f32 {
-    let (Some(first), Some(last)) = (word.first(), word.last()) else { return 0.0 };
+    let (Some(first), Some(last)) = (word.first(), word.last()) else {
+        return 0.0;
+    };
     let t0 = source.times.get(*first).map_or(source.start, |time| time.0);
-    let t1 = source.times.get(*last).map_or(source.end, |time| time.0 + time.1);
+    let t1 = source
+        .times
+        .get(*last)
+        .map_or(source.end, |time| time.0 + time.1);
     word.len().min(8) as f32 * 14.0 + ((t1 - t0).clamp(0.0, 2.5) as f32) * 18.0
 }
 
@@ -1023,25 +1343,41 @@ fn sources(lyrics: &Lyrics, tuning: &Values) -> Vec<Source> {
         .map(|(i, line)| {
             source_line(
                 line,
-                lyrics.lines.get(i + 1).map_or(f64::INFINITY, |next| next.start),
+                lyrics
+                    .lines
+                    .get(i + 1)
+                    .map_or(f64::INFINITY, |next| next.start),
                 false,
                 tuning.doodle,
             )
         })
         .collect();
-    let title = lyrics.title.as_deref().map(str::trim).filter(|text| !text.is_empty());
+    let title = lyrics
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|text| !text.is_empty());
     if !tuning.credits || out.is_empty() {
         return out;
     }
     let Some(title) = title else { return out };
-    let at = out.iter().map(|line| line.end).fold(f64::NEG_INFINITY, f64::max) + CREDITS_DELAY;
+    let at = out
+        .iter()
+        .map(|line| line.end)
+        .fold(f64::NEG_INFINITY, f64::max)
+        + CREDITS_DELAY;
     if let Some(last) = out.last_mut() {
         last.next = last.next.min(at);
     }
     let named = credit_line(title, at);
     let after = named.end + 0.2;
     out.push(named);
-    if let Some(artist) = lyrics.artist.as_deref().map(str::trim).filter(|text| !text.is_empty()) {
+    if let Some(artist) = lyrics
+        .artist
+        .as_deref()
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+    {
         out.push(credit_line(artist, after));
     }
     out
@@ -1077,7 +1413,9 @@ fn source_line(line: &Line, next: f64, credits: bool, doodle: f32) -> Source {
     }
     let mut words: Vec<Vec<usize>> = Vec::new();
     for unit in crate::lumiere_upstream::lyrics_util::layout_units(line, true) {
-        let idx: Vec<usize> = (0..chars.len()).filter(|k| unit.words.contains(&owner[*k])).collect();
+        let idx: Vec<usize> = (0..chars.len())
+            .filter(|k| unit.words.contains(&owner[*k]))
+            .collect();
         if idx.is_empty() {
             continue;
         }
@@ -1086,7 +1424,15 @@ fn source_line(line: &Line, next: f64, credits: bool, doodle: f32) -> Source {
             _ => words.push(idx),
         }
     }
-    Source { chars, times, words, start: line.start, end: line.end.max(line.start), next, credits }
+    Source {
+        chars,
+        times,
+        words,
+        start: line.start,
+        end: line.end.max(line.start),
+        next,
+        credits,
+    }
 }
 
 /// The title or artist as one more line: a character every 0.1 s, each sung for 0.5 s.
@@ -1101,12 +1447,26 @@ fn credit_line(text: &str, at: f64) -> Source {
         })
         .collect();
     let end = words.last().map_or(at, |word| word.end);
-    source_line(&Line { words, start: at, end, text: text.to_owned(), ..Line::default() }, f64::INFINITY, true, 0.0)
+    source_line(
+        &Line {
+            words,
+            start: at,
+            end,
+            text: text.to_owned(),
+            ..Line::default()
+        },
+        f64::INFINITY,
+        true,
+        0.0,
+    )
 }
 
 fn members(options: &[(&str, bool)]) -> Vec<String> {
     let all = !options.iter().any(|&(_, enabled)| enabled);
-    options.iter().filter_map(|&(name, enabled)| (all || enabled).then(|| name.to_owned())).collect()
+    options
+        .iter()
+        .filter_map(|&(name, enabled)| (all || enabled).then(|| name.to_owned()))
+        .collect()
 }
 
 fn idx_all(n: usize) -> Vec<usize> {
@@ -1125,9 +1485,22 @@ fn bounds(items: &[Placed]) -> (Box, f32, f32) {
         y1 = y1.max(item.y + item.s / 2.0);
     }
     if items.is_empty() {
-        return (Box { x0: 0.0, x1: 1.0, y0: 0.0, y1: 1.0 }, 1.0, 1.0);
+        return (
+            Box {
+                x0: 0.0,
+                x1: 1.0,
+                y0: 0.0,
+                y1: 1.0,
+            },
+            1.0,
+            1.0,
+        );
     }
-    (Box { x0, x1, y0, y1 }, (x1 - x0).max(0.01), (y1 - y0).max(0.01))
+    (
+        Box { x0, x1, y0, y1 },
+        (x1 - x0).max(0.01),
+        (y1 - y0).max(0.01),
+    )
 }
 
 fn overlap(a: Box, b: Box) -> f32 {
@@ -1135,7 +1508,10 @@ fn overlap(a: Box, b: Box) -> f32 {
 }
 
 fn separate(a: Box, b: Box) -> f32 {
-    (a.x0 - b.x1).max(b.x0 - a.x1).max(a.y0 - b.y1).max(b.y0 - a.y1)
+    (a.x0 - b.x1)
+        .max(b.x0 - a.x1)
+        .max(a.y0 - b.y1)
+        .max(b.y0 - a.y1)
 }
 
 fn hash_text(chars: &[char]) -> u32 {
@@ -1178,7 +1554,10 @@ fn wide(ch: char) -> bool {
 }
 
 fn punct(ch: char) -> bool {
-    matches!(ch, '，' | '。' | '、' | '！' | '？' | '!' | '?' | ',' | '.' | '・' | '…')
+    matches!(
+        ch,
+        '，' | '。' | '、' | '！' | '？' | '!' | '?' | ',' | '.' | '・' | '…'
+    )
 }
 
 fn turns(ch: char) -> bool {

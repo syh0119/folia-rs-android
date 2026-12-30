@@ -124,15 +124,27 @@ impl Line {
 impl Char {
     /// When the character starts to appear: written from `wt`, faded in from `t`.
     pub fn start(&self) -> f64 {
-        if self.appear_dur > 0.0 { self.t } else { self.wt }
+        if self.appear_dur > 0.0 {
+            self.t
+        } else {
+            self.wt
+        }
     }
 }
 
 /// The scene for this song, size and tuning; rebuilt when a skeleton finishes in the background.
-pub fn scene(lyrics: &Lyrics, width: f32, height: f32, font_scale: f32, tuning: &Values) -> Arc<Scene> {
+pub fn scene(
+    lyrics: &Lyrics,
+    width: f32,
+    height: f32,
+    font_scale: f32,
+    tuning: &Values,
+) -> Arc<Scene> {
     let song = layout::song(lyrics, width, height, font_scale, tuning);
     let epoch = ink::epoch();
-    let mut slot = cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut slot = cache()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     if let Some((held, at, scene)) = slot.as_ref()
         && Arc::ptr_eq(held, &song)
         && *at == epoch
@@ -154,7 +166,11 @@ fn cache() -> &'static Mutex<Cached> {
 fn build(song: &Song, width: f32, height: f32, tuning: &Values) -> Scene {
     let warp = tuning.warp;
     let speed = f64::from(tuning.write_speed).max(0.4);
-    let appear: Vec<&str> = tuning.appear.iter().filter_map(|&(name, enabled)| enabled.then_some(name)).collect();
+    let appear: Vec<&str> = tuning
+        .appear
+        .iter()
+        .filter_map(|&(name, enabled)| enabled.then_some(name))
+        .collect();
     let timing = song.timing;
     let mut lines: Vec<Line> = song
         .spans
@@ -183,7 +199,9 @@ fn build(song: &Song, width: f32, height: f32, tuning: &Values) -> Scene {
                 done: span.end,
                 chars: Vec::new(),
             };
-            apply_appear(&mut line, &mut chars, span.next, &appear, speed, song.seed, li);
+            apply_appear(
+                &mut line, &mut chars, span.next, &appear, speed, song.seed, li,
+            );
             line.chars = chars;
             line
         })
@@ -195,13 +213,26 @@ fn build(song: &Song, width: f32, height: f32, tuning: &Values) -> Scene {
             .chars
             .iter()
             .filter(|c| c.glyph.is_some())
-            .fold(line.end, |end, c| end.max(c.start() + if c.appear_dur > 0.0 { c.appear_dur } else { c.wd }));
+            .fold(line.end, |end, c| {
+                end.max(
+                    c.start()
+                        + if c.appear_dur > 0.0 {
+                            c.appear_dur
+                        } else {
+                            c.wd
+                        },
+                )
+            });
         if line.fingers {
             line.wipe = wipe_of(line.rect, li);
         }
     }
     let big = big_hits(song, &lines, width, height);
-    Scene { lines, big, seed: song.seed }
+    Scene {
+        lines,
+        big,
+        seed: song.seed,
+    }
 }
 
 /// One character with its warped skeleton, edge beads, drips and end beads (the original `decorate`).
@@ -221,12 +252,19 @@ fn decorate(laid: &layout::Laid, li: usize, i: usize, warp: f32) -> Char {
         drips: Vec::new(),
         ends: Vec::new(),
     };
-    let Some(base) = ink::glyph(laid.ch) else { return c };
-    let mut rnd = Rng((li as u32).wrapping_mul(131).wrapping_add((i as u32).wrapping_mul(17)).wrapping_add(5));
+    let Some(base) = ink::glyph(laid.ch) else {
+        return c;
+    };
+    let mut rnd = Rng((li as u32)
+        .wrapping_mul(131)
+        .wrapping_add((i as u32).wrapping_mul(17))
+        .wrapping_add(5));
     let mut shape = Rng((rnd.next() * 1e9) as u32);
     let g = warp_glyph(&base, &mut shape, warp);
     let mut placed_beads: Vec<(f32, f32, f32)> = Vec::new();
-    let bead_thin = (8.0 / g.strokes.len().max(1) as f32).sqrt().clamp(0.45, 1.0);
+    let bead_thin = (8.0 / g.strokes.len().max(1) as f32)
+        .sqrt()
+        .clamp(0.45, 1.0);
     c.beads = g
         .strokes
         .iter()
@@ -248,7 +286,15 @@ fn decorate(laid: &layout::Laid, li: usize, i: usize, warp: f32) -> Char {
                     });
                     if !too_close {
                         placed_beads.push((x, y, r));
-                        out.push(Bead { s, x, y, nx: nx * side, ny: ny * side, r, j: rnd.unit() });
+                        out.push(Bead {
+                            s,
+                            x,
+                            y,
+                            nx: nx * side,
+                            ny: ny * side,
+                            r,
+                            j: rnd.unit(),
+                        });
                     }
                 }
                 s += step * (0.5 + rnd.unit());
@@ -353,12 +399,32 @@ fn schedule_write(chars: &[Char], nat: &[f64], k: f64, starts: &mut Vec<f64>) ->
 
 /// The original `applyAppear`: write the line at one pace that finishes by the next line (at most 0.3x the
 /// natural time); a line that cannot finish even then fades in when fading is on.
-fn apply_appear(line: &mut Line, chars: &mut [Char], next: f64, appear: &[&str], speed: f64, seed: u32, li: usize) {
-    let kinds: Vec<&str> = appear.iter().copied().filter(|kind| *kind != "fade").collect();
+fn apply_appear(
+    line: &mut Line,
+    chars: &mut [Char],
+    next: f64,
+    appear: &[&str],
+    speed: f64,
+    seed: u32,
+    li: usize,
+) {
+    let kinds: Vec<&str> = appear
+        .iter()
+        .copied()
+        .filter(|kind| *kind != "fade")
+        .collect();
     let can_fade = appear.contains(&"fade");
-    let pick = Rng(seed.wrapping_add((li as u32).wrapping_mul(613)).wrapping_add(11)).next();
-    let kind = (!kinds.is_empty()).then(|| kinds[((pick * kinds.len() as f64) as usize).min(kinds.len() - 1)]);
-    let nat: Vec<f64> = chars.iter().filter_map(|c| c.glyph.as_ref()).map(|g| natural_write_time(g, speed)).collect();
+    let pick = Rng(seed
+        .wrapping_add((li as u32).wrapping_mul(613))
+        .wrapping_add(11))
+    .next();
+    let kind = (!kinds.is_empty())
+        .then(|| kinds[((pick * kinds.len() as f64) as usize).min(kinds.len() - 1)]);
+    let nat: Vec<f64> = chars
+        .iter()
+        .filter_map(|c| c.glyph.as_ref())
+        .map(|g| natural_write_time(g, speed))
+        .collect();
     let until = next.max(line.end);
     let mut starts = Vec::with_capacity(nat.len());
     let mut k = 1.0;
@@ -376,7 +442,12 @@ fn apply_appear(line: &mut Line, chars: &mut [Char], next: f64, appear: &[&str],
     }
     let end = schedule_write(chars, &nat, k, &mut starts);
     let fade = kind.is_none() || (can_fade && !nat.is_empty() && end > until + 1e-3);
-    for ((c, start), n) in chars.iter_mut().filter(|c| c.glyph.is_some()).zip(&starts).zip(&nat) {
+    for ((c, start), n) in chars
+        .iter_mut()
+        .filter(|c| c.glyph.is_some())
+        .zip(&starts)
+        .zip(&nat)
+    {
         c.wt = *start;
         c.wd = n * k;
     }
@@ -388,17 +459,33 @@ fn apply_appear(line: &mut Line, chars: &mut [Char], next: f64, appear: &[&str],
         line.appear_breath_until = line.end + BREATH_HOLD;
     }
     for c in chars.iter_mut() {
-        c.appear_dur = if fade { (c.d * 3.0).clamp(0.35, 1.2) } else { 0.0 };
+        c.appear_dur = if fade {
+            (c.d * 3.0).clamp(0.35, 1.2)
+        } else {
+            0.0
+        };
     }
 }
 
 /// The artist is written after the title: its writing moves to 0.4 s after the title's last character.
 fn align_credits(lines: &mut [Line], spans: &[layout::Span]) {
-    let mut credits = spans.iter().enumerate().filter(|(_, span)| span.credits).map(|(i, _)| i);
-    let (Some(title), Some(artist)) = (credits.next(), credits.next()) else { return };
-    let Some(last) = lines[title].chars.iter().rev().find(|c| c.glyph.is_some()) else { return };
+    let mut credits = spans
+        .iter()
+        .enumerate()
+        .filter(|(_, span)| span.credits)
+        .map(|(i, _)| i);
+    let (Some(title), Some(artist)) = (credits.next(), credits.next()) else {
+        return;
+    };
+    let Some(last) = lines[title].chars.iter().rev().find(|c| c.glyph.is_some()) else {
+        return;
+    };
     let ready = last.wt + last.wd + 0.4;
-    let shift = lines[artist].chars.iter().find(|c| c.glyph.is_some()).map_or(0.0, |first| (ready - first.wt).max(0.0));
+    let shift = lines[artist]
+        .chars
+        .iter()
+        .find(|c| c.glyph.is_some())
+        .map_or(0.0, |first| (ready - first.wt).max(0.0));
     for c in &mut lines[artist].chars {
         c.wt += shift;
     }
@@ -442,7 +529,13 @@ fn yield_places(lines: &mut [Line], spans: &[layout::Span], timing: Timing) {
 }
 
 fn rect_of(chars: &[Char]) -> Rect {
-    let mut rect = Rect { x0: f32::INFINITY, x1: f32::NEG_INFINITY, y0: f32::INFINITY, y1: f32::NEG_INFINITY, s: 0.0 };
+    let mut rect = Rect {
+        x0: f32::INFINITY,
+        x1: f32::NEG_INFINITY,
+        y0: f32::INFINITY,
+        y1: f32::NEG_INFINITY,
+        s: 0.0,
+    };
     for c in chars.iter().filter(|c| c.glyph.is_some()) {
         rect.x0 = rect.x0.min(c.x - c.s / 2.0);
         rect.x1 = rect.x1.max(c.x + c.s / 2.0);
@@ -471,7 +564,9 @@ fn wipe_of(rect: Rect, li: usize) -> Option<Wipe> {
     let mut streaks = Vec::new();
     for k in 0..passes {
         let dir = if k % 2 == 0 { start_dir } else { -start_dir };
-        let yc = cy + (k as f32 / (passes - 1) as f32 - 0.5) * span.max(0.0) + (rnd.unit() - 0.5) * fw * 0.8;
+        let yc = cy
+            + (k as f32 / (passes - 1) as f32 - 0.5) * span.max(0.0)
+            + (rnd.unit() - 0.5) * fw * 0.8;
         let shrink = 1.0 - k as f32 * 0.08;
         let mid = (rect.x0 + rect.x1) / 2.0;
         let half = ((rect.x1 - rect.x0) / 2.0 + pad) * shrink;
@@ -483,7 +578,11 @@ fn wipe_of(rect: Rect, li: usize) -> Option<Wipe> {
         let b = ((k + 1) as f32 / passes as f32 * 0.92 + 0.08).min(1.0);
         for f in 0..n {
             let y_off = (f as f32 - (n as f32 - 1.0) / 2.0) * gap + (rnd.unit() - 0.5) * fw * 0.25;
-            let len_k = if f == n - 1 { 0.84 + rnd.unit() * 0.1 } else { 0.95 + rnd.unit() * 0.05 };
+            let len_k = if f == n - 1 {
+                0.84 + rnd.unit() * 0.1
+            } else {
+                0.95 + rnd.unit() * 0.05
+            };
             let wav = rect.s * 0.04 * rnd.unit();
             let pts = (0..=24)
                 .map(|i| {
@@ -497,7 +596,12 @@ fn wipe_of(rect: Rect, li: usize) -> Option<Wipe> {
                     (x, y)
                 })
                 .collect();
-            streaks.push(Streak { pts, w: fw * (0.85 + rnd.unit() * 0.3), a, b });
+            streaks.push(Streak {
+                pts,
+                w: fw * (0.85 + rnd.unit() * 0.3),
+                a,
+                b,
+            });
         }
     }
     let mut beads = Vec::new();
@@ -506,10 +610,18 @@ fn wipe_of(rect: Rect, li: usize) -> Option<Wipe> {
         beads.push((ex, ey, st.w * 0.22 + 1.5 * rnd.unit()));
         if rnd.unit() < 0.6 {
             let back = (st.pts[1].0 - st.pts[0].0) * 0.6;
-            beads.push((ex - back, ey + (rnd.unit() - 0.5) * st.w * 0.6, 1.5 + rnd.unit() * 2.5));
+            beads.push((
+                ex - back,
+                ey + (rnd.unit() - 0.5) * st.w * 0.6,
+                1.5 + rnd.unit() * 2.5,
+            ));
         }
     }
-    Some(Wipe { streaks, beads, dur: 0.32 * passes as f64 })
+    Some(Wipe {
+        streaks,
+        beads,
+        dur: 0.32 * passes as f64,
+    })
 }
 
 impl Wipe {
@@ -547,7 +659,12 @@ fn big_hits(song: &Song, lines: &[Line], width: f32, height: f32) -> Vec<Hit> {
         if rnd.unit() >= 0.6 {
             continue;
         }
-        out.push(rain_hit(laid.t, Some(lines[laid.line].rect), [width, height], &mut rnd));
+        out.push(rain_hit(
+            laid.t,
+            Some(lines[laid.line].rect),
+            [width, height],
+            &mut rnd,
+        ));
     }
     out.sort_by(|a, b| a.t.total_cmp(&b.t));
     out
@@ -560,8 +677,9 @@ pub(super) fn rain_hit(time: f64, rect: Option<Rect>, size: [f32; 2], random: &m
     for _ in 0..8 {
         x = width * (0.03 + 0.94 * random.unit());
         y = height * (0.03 + 0.94 * random.unit());
-        if rect.is_none_or(|rect| x < rect.x0 - 20.0 || x > rect.x1 + 20.0 || y < rect.y0 - 20.0 || y > rect.y1 + 20.0)
-        {
+        if rect.is_none_or(|rect| {
+            x < rect.x0 - 20.0 || x > rect.x1 + 20.0 || y < rect.y0 - 20.0 || y > rect.y1 + 20.0
+        }) {
             break;
         }
     }
@@ -571,8 +689,19 @@ pub(super) fn rain_hit(time: f64, rect: Option<Rect>, size: [f32; 2], random: &m
         .map(|_| {
             let angle = random.unit() * std::f32::consts::TAU;
             let distance = r * (1.5 + random.unit() * 1.4);
-            [angle.cos() * distance, angle.sin() * distance * 0.85 + r * 0.2, (1.0 + random.unit() * 1.6) * k]
+            [
+                angle.cos() * distance,
+                angle.sin() * distance * 0.85 + r * 0.2,
+                (1.0 + random.unit() * 1.6) * k,
+            ]
         })
         .collect();
-    Hit { t: time, x, y, r, sat, seed: random.unit() * 100.0 }
+    Hit {
+        t: time,
+        x,
+        y,
+        r,
+        sat,
+        seed: random.unit() * 100.0,
+    }
 }

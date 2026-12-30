@@ -57,7 +57,18 @@ impl Flake {
             sy = 1.0 - 0.08 * flatten;
             y -= self.radius * 0.1 * self.melt;
         }
-        [x, y, radius, self.rotation, (self.melt * 15.0).min(14.999), self.row as f32, alpha, focus, sx, sy]
+        [
+            x,
+            y,
+            radius,
+            self.rotation,
+            (self.melt * 15.0).min(14.999),
+            self.row as f32,
+            alpha,
+            focus,
+            sx,
+            sy,
+        ]
     }
 }
 
@@ -96,8 +107,12 @@ impl Simulation {
         let k = self.size[1] / 1000.0;
         let wind = self.settings[3];
         let clump = self.random.unit() < 0.6;
-        let radius =
-            if self.random.unit() < 0.3 { self.random(4.5, 6.0) } else { self.random(2.5, 4.5) } * k * self.settings[1];
+        let radius = if self.random.unit() < 0.3 {
+            self.random(4.5, 6.0)
+        } else {
+            self.random(2.5, 4.5)
+        } * k
+            * self.settings[1];
         let approach = self.random(2.0, 3.2) / (0.75 + 0.25 * wind);
         let distance = self.random(45.0, 75.0) * k * approach;
         let calm = 1.0 / (0.6 + 0.4 * wind);
@@ -113,7 +128,10 @@ impl Simulation {
                 7 + (self.random.unit() * 5.0).floor() as usize
             },
             approach,
-            offset: [self.random(-15.0, 15.0) * k - fall::slope(wind) * distance, -distance],
+            offset: [
+                self.random(-15.0, 15.0) * k - fall::slope(wind) * distance,
+                -distance,
+            ],
             curl: self.random(-0.2, 0.2) * calm,
             frequency: self.random(1.5, 3.5),
             flutter: self.random(1.0, 4.0) * k * calm,
@@ -134,7 +152,9 @@ impl Simulation {
     }
 
     fn touches(flake: &Flake, segments: &[WetSegment]) -> bool {
-        segments.iter().any(|segment| distance(flake.x, flake.y, segment) < segment[4] * 0.5 + flake.radius * 0.6)
+        segments.iter().any(|segment| {
+            distance(flake.x, flake.y, segment) < segment[4] * 0.5 + flake.radius * 0.6
+        })
     }
 
     fn melt(&mut self, flake: &mut Flake, amount: f32, lumps: &[atlas::Lump]) -> bool {
@@ -147,8 +167,11 @@ impl Simulation {
             let (sin, cos) = flake.rotation.sin_cos();
             for (index, lump) in lumps.iter().enumerate().take(3) {
                 let x = flake.x + (lump.x * cos - lump.y * sin) * flake.radius;
-                let y = flake.y + (lump.x * sin + lump.y * cos) * flake.radius + flake.radius * 0.25;
-                let id = self.water.spawn(x, y, (total * lump.weight).max(1.0).sqrt(), 1.0, 0.0);
+                let y =
+                    flake.y + (lump.x * sin + lump.y * cos) * flake.radius + flake.radius * 0.25;
+                let id = self
+                    .water
+                    .spawn(x, y, (total * lump.weight).max(1.0).sqrt(), 1.0, 0.0);
                 if let Some(drop) = self.water.get_mut(id) {
                     drop.pin = Some([x, y]);
                 }
@@ -165,7 +188,11 @@ impl Simulation {
                     weight += lumps[index].weight;
                 }
             }
-            for (index, id) in drops.iter().enumerate().filter_map(|(index, id)| id.map(|id| (index, id))) {
+            for (index, id) in drops
+                .iter()
+                .enumerate()
+                .filter_map(|(index, id)| id.map(|id| (index, id)))
+            {
                 if let Some(drop) = self.water.get_mut(id) {
                     drop.mass += delta * lumps[index].weight / weight.max(0.0001);
                 }
@@ -183,8 +210,15 @@ impl Simulation {
         true
     }
 
-    fn step(&mut self, dt: f32, lumps: &[Vec<atlas::Lump>], sweeps: &[WetSegment], wet: &[WetSegment]) {
-        self.fall.step(dt, self.settings[0] * self.settings[4], self.settings[3]);
+    fn step(
+        &mut self,
+        dt: f32,
+        lumps: &[Vec<atlas::Lump>],
+        sweeps: &[WetSegment],
+        wet: &[WetSegment],
+    ) {
+        self.fall
+            .step(dt, self.settings[0] * self.settings[4], self.settings[3]);
         self.spawn += dt * self.settings[0] * 25.0 * self.size[0] * self.size[1] / (1280.0 * 720.0);
         while self.spawn >= 1.0 {
             let flake = self.new_flake();
@@ -202,7 +236,8 @@ impl Simulation {
             }
             if landing {
                 let near = self.water.near(flake.x, flake.y, flake.radius * 0.6);
-                flake.quick = Self::touches(&flake, sweeps) || Self::touches(&flake, wet) || near.is_some();
+                flake.quick =
+                    Self::touches(&flake, sweeps) || Self::touches(&flake, wet) || near.is_some();
                 if let Some(id) = near {
                     let mass = self.water_of(flake.radius);
                     if let Some(drop) = self.water.get_mut(id) {
@@ -254,7 +289,13 @@ pub(super) struct Snow {
 
 impl Snow {
     pub fn new(lumps: Vec<Vec<atlas::Lump>>) -> Self {
-        Self { lumps, simulation: None, flakes: Vec::new(), drops: Vec::new(), fog: Vec::new() }
+        Self {
+            lumps,
+            simulation: None,
+            flakes: Vec::new(),
+            drops: Vec::new(),
+            fog: Vec::new(),
+        }
     }
 
     pub fn clear(&mut self) {
@@ -270,13 +311,23 @@ impl Snow {
             uniform.snow[0],
             uniform.snow[1],
             uniform.snow[2],
-            if uniform.environment[0] > 0.5 { 0.0 } else { uniform.bus },
-            if uniform.environment[0] > 0.5 { 0.0 } else { 1.0 },
+            if uniform.environment[0] > 0.5 {
+                0.0
+            } else {
+                uniform.bus
+            },
+            if uniform.environment[0] > 0.5 {
+                0.0
+            } else {
+                1.0
+            },
         ];
         if self.simulation.is_none() {
             self.simulation = Some(Simulation::new(uniform.resolution, settings));
         }
-        let Some(simulation) = &mut self.simulation else { return };
+        let Some(simulation) = &mut self.simulation else {
+            return;
+        };
         if simulation.size != uniform.resolution {
             simulation.size = uniform.resolution;
             simulation.flakes.clear();
@@ -288,8 +339,11 @@ impl Snow {
         self.flakes.clear();
         self.drops.clear();
         self.fog.clear();
-        simulation.fall.pack(simulation.time as f32, &mut self.flakes);
-        self.flakes.extend(simulation.flakes.iter().map(Flake::pack));
+        simulation
+            .fall
+            .pack(simulation.time as f32, &mut self.flakes);
+        self.flakes
+            .extend(simulation.flakes.iter().map(Flake::pack));
         simulation.water.outputs(
             &mut self.drops,
             &mut self.flakes,

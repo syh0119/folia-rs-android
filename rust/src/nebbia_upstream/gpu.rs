@@ -3,9 +3,9 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use bytemuck::{Pod, Zeroable};
 use crate::lumiere_upstream::compat::Size;
 use crate::lumiere_upstream::core::Theme;
+use bytemuck::{Pod, Zeroable};
 
 use super::cache::Buildings;
 use super::palette::palette;
@@ -55,6 +55,7 @@ pub struct Uniforms {
 /// One frame for the window shader. Segments and drops belong to this frame, not a process-wide buffer.
 pub struct Pass {
     pub uniforms: Uniforms,
+    paused: bool,
     pub segments: Vec<super::place::Segment>,
     pub drops: Vec<super::place::Drop>,
     /// Local environment time advanced this frame, independent of lyric seeks, clamped to 100 ms.
@@ -71,13 +72,13 @@ pub(super) struct FrameIn<'a> {
     pub static_mode: bool,
     pub paused: bool,
     pub lyrics: &'a crate::lumiere_upstream::core::Lyrics,
-    pub time: f64,
+    pub lyric_time: f64,
+    pub clock: super::SceneClock,
     pub size: Size,
     pub theme: &'a Theme,
     pub font_scale: f32,
     pub tuning: &'a super::tuning::Values,
     pub energy: f32,
-    pub elapsed: f32,
     pub see_through: bool,
     pub daylight: bool,
     pub smart: crate::lumiere_upstream::core::SmartBeat<'a>,
@@ -92,13 +93,13 @@ pub(super) fn frame_in(frame: FrameIn<'_>, paint: &mut place::Paint) -> Pass {
         static_mode,
         paused,
         lyrics,
-        time,
+        lyric_time,
+        clock,
         size,
         theme,
         font_scale,
         tuning,
         energy,
-        elapsed,
         see_through,
         daylight,
         smart,
@@ -116,8 +117,16 @@ pub(super) fn frame_in(frame: FrameIn<'_>, paint: &mut place::Paint) -> Pass {
         stroke_width: tuning.stroke_width,
         write_speed: tuning.write_speed.max(0.4),
         refog: f64::from(tuning.refog).max(0.5),
-        rain_hit: if rainy && !static_mode { tuning.rain_hit * smart.rain_strength } else { 0.0 },
-        rain_big: if rainy { tuning.rain_big * smart.rain_strength } else { 0.0 },
+        rain_hit: if rainy && !static_mode {
+            tuning.rain_hit * smart.rain_strength
+        } else {
+            0.0
+        },
+        rain_big: if rainy {
+            tuning.rain_big * smart.rain_strength
+        } else {
+            0.0
+        },
         ice: snowy,
         ice_scale: height / 1000.0,
         water: !rainy,
@@ -125,7 +134,7 @@ pub(super) fn frame_in(frame: FrameIn<'_>, paint: &mut place::Paint) -> Pass {
     voice.update(smart.vocal, &scene, [width, height]);
     let drive = place::paint_with_voice(
         &scene,
-        time,
+        lyric_time,
         [width, height],
         &knobs,
         (energy, voice.active().then_some(&*voice)),
@@ -141,13 +150,13 @@ pub(super) fn frame_in(frame: FrameIn<'_>, paint: &mut place::Paint) -> Pass {
     }
     let day_street = daylight && !see_through && tuning.behind == "night";
     let colors = palette(theme, day_street);
-    let beat = motion.step(smart, time, [width, height], tuning, &colors, paused);
+    let beat = motion.step(smart, clock, [width, height], tuning, &colors, paused);
     beat.drops.apply(&mut drops);
     let aspect = width / height;
     let (jelly, jelly_c) = if let Some(jelly) = beat.jelly {
         jelly
     } else if aquarium {
-        super::aquarium::jellies(time, aspect, tuning.jelly_size, &colors)
+        super::aquarium::jellies(clock.time, aspect, tuning.jelly_size, &colors)
     } else {
         ([[0.0; 4]; 24], [[0.0; 4]; 24])
     };
@@ -155,14 +164,19 @@ pub(super) fn frame_in(frame: FrameIn<'_>, paint: &mut place::Paint) -> Pass {
     let pad = |rgb: [f32; 3]| [rgb[0], rgb[1], rgb[2], 0.0];
     let [sx, sy, sr, si] = drive.spot;
     Pass {
+        paused,
         uniforms: Uniforms {
             resolution: [width, height],
             mask_size: mask_size(width * render_scale, height * render_scale).map(|v| v as f32),
-            time: time as f32,
+            time: clock.time as f32,
             bus: tuning.bus_speed,
             neon: tuning.neon,
             mist: tuning.mist,
-            spot_i: if tuning.show_spot { si * tuning.spot } else { 0.0 },
+            spot_i: if tuning.show_spot {
+                si * tuning.spot
+            } else {
+                0.0
+            },
             spot_r: (sr / height * 0.75).max(0.02) * beat.spot_scale,
             scale: 1.0,
             encode: 0.0,
@@ -170,10 +184,19 @@ pub(super) fn frame_in(frame: FrameIn<'_>, paint: &mut place::Paint) -> Pass {
             spot_src: [spot_x * aspect, (1.0 - spot_x) * aspect],
             sky0: {
                 let mut color = pad(colors.sky0);
-                color[3] = if aquarium || static_mode { 0.0 } else { tuning.bump };
+                color[3] = if aquarium || static_mode {
+                    0.0
+                } else {
+                    tuning.bump
+                };
                 color
             },
-            sky1: [colors.sky1[0], colors.sky1[1], colors.sky1[2], f32::from(day_street)],
+            sky1: [
+                colors.sky1[0],
+                colors.sky1[1],
+                colors.sky1[2],
+                f32::from(day_street),
+            ],
             la: pad(colors.la),
             lb: pad(colors.lb),
             lc: pad(colors.lc),
@@ -186,7 +209,11 @@ pub(super) fn frame_in(frame: FrameIn<'_>, paint: &mut place::Paint) -> Pass {
                 f32::from(see_through || tuning.behind == "backdrop"),
             ],
             water: [tuning.dew, tuning.dew_size, tuning.dew_glint, 0.0],
-            mist_tint: if daylight { [0.86, 0.89, 0.92, 0.0] } else { [0.07, 0.08, 0.1, 0.0] },
+            mist_tint: if daylight {
+                [0.86, 0.89, 0.92, 0.0]
+            } else {
+                [0.07, 0.08, 0.1, 0.0]
+            },
             jelly,
             jelly_c,
             bursts: beat.bursts,
@@ -198,17 +225,17 @@ pub(super) fn frame_in(frame: FrameIn<'_>, paint: &mut place::Paint) -> Pass {
                 beat.beat_rows,
             ],
             aqua_motion: [beat.weed_idle, 0.0, 0.0, 0.0],
-            snow: [
-                tuning.snow,
-                tuning.snow_size,
-                tuning.snow_melt,
-                tuning.hold,
+            snow: [tuning.snow, tuning.snow_size, tuning.snow_melt, tuning.hold],
+            motion: [
+                beat.drops.shift[0] / width,
+                beat.drops.shift[1] / height,
+                f32::from(beat.drops.driven),
+                0.0,
             ],
-            motion: [beat.drops.shift[0] / width, beat.drops.shift[1] / height, f32::from(beat.drops.driven), 0.0],
         },
         segments,
         drops,
-        elapsed: elapsed.clamp(0.0, 0.1),
+        elapsed: clock.elapsed,
         knobs,
         ice,
         sweeps: std::mem::take(&mut paint.sweeps),
@@ -218,7 +245,10 @@ pub(super) fn frame_in(frame: FrameIn<'_>, paint: &mut place::Paint) -> Pass {
 }
 
 fn mask_size(width: f32, height: f32) -> [u32; 2] {
-    [(width * MASK_SCALE).round().max(1.0) as u32, (height * MASK_SCALE).round().max(1.0) as u32]
+    [
+        (width * MASK_SCALE).round().max(1.0) as u32,
+        (height * MASK_SCALE).round().max(1.0) as u32,
+    ]
 }
 
 const INSTANCE: u64 = std::mem::size_of::<[f32; 6]>() as u64;
@@ -232,7 +262,11 @@ struct Instances {
 
 impl Instances {
     fn new(device: &wgpu::Device) -> Self {
-        Self { buffer: instance_buffer(device, 256), capacity: 256, count: 0 }
+        Self {
+            buffer: instance_buffer(device, 256),
+            capacity: 256,
+            count: 0,
+        }
     }
 
     fn write(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, items: &[[f32; 6]]) {
@@ -340,7 +374,10 @@ impl Renderer {
             layout: &noise_layout,
             entries: &[],
         });
-        let glass_layout = layout(device, &[uniform_entry(0), texture_entry(1), sampler_entry(2)]);
+        let glass_layout = layout(
+            device,
+            &[uniform_entry(0), texture_entry(1), sampler_entry(2)],
+        );
         let uniform = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("folia-nebbia-uniforms"),
             size: std::mem::size_of::<Uniforms>() as u64,
@@ -366,9 +403,18 @@ impl Renderer {
             label: Some("folia-nebbia-glass"),
             layout: &glass_layout,
             entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: uniform.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&sprite) },
-                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&sampler) },
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: uniform.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&sprite),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::Sampler(&sampler),
+                },
             ],
         });
         let max = wgpu::BlendState {
@@ -392,10 +438,19 @@ impl Renderer {
                 operation: wgpu::BlendOperation::Add,
             },
         };
-        let glass = Stage { device, layout: &glass_layout, module: &glass_module };
+        let glass = Stage {
+            device,
+            layout: &glass_layout,
+            module: &glass_module,
+        };
         let (particles, lumps) = super::particles::Gpu::new(device, queue, format);
         Self {
-            fill: Stage { device, layout: &fill_layout, module: &window_module }.pipeline(
+            fill: Stage {
+                device,
+                layout: &fill_layout,
+                module: &window_module,
+            }
+            .pipeline(
                 "vs",
                 "fs_fill",
                 wgpu::TextureFormat::Rgba8Unorm,
@@ -403,7 +458,12 @@ impl Renderer {
                 false,
             ),
             fog: ["fs_fog_blur", "fs_fog_glow", "fs_fog_sharp"].map(|entry| {
-                Stage { device, layout: &fog_layout, module: &window_module }.pipeline(
+                Stage {
+                    device,
+                    layout: &fog_layout,
+                    module: &window_module,
+                }
+                .pipeline(
                     "vs",
                     entry,
                     wgpu::TextureFormat::Rgba16Float,
@@ -411,7 +471,12 @@ impl Renderer {
                     false,
                 )
             }),
-            noise: Stage { device, layout: &noise_layout, module: &window_module }.pipeline(
+            noise: Stage {
+                device,
+                layout: &noise_layout,
+                module: &window_module,
+            }
+            .pipeline(
                 "vs",
                 "fs_noise",
                 wgpu::TextureFormat::Rgba8Unorm,
@@ -421,15 +486,32 @@ impl Renderer {
             noise_bind,
             fog_layout,
             ring_sampler,
-            window: Stage { device, layout: &window_layout, module: &window_module }.pipeline(
+            window: Stage {
+                device,
+                layout: &window_layout,
+                module: &window_module,
+            }
+            .pipeline(
                 "vs",
                 "fs",
                 format,
                 wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING,
                 false,
             ),
-            mask: glass.pipeline("vs_mask", "fs_mask", wgpu::TextureFormat::R8Unorm, max, true),
-            drop: glass.pipeline("vs_drop", "fs_drop", wgpu::TextureFormat::Rgba8Unorm, smoother, true),
+            mask: glass.pipeline(
+                "vs_mask",
+                "fs_mask",
+                wgpu::TextureFormat::R8Unorm,
+                max,
+                true,
+            ),
+            drop: glass.pipeline(
+                "vs_drop",
+                "fs_drop",
+                wgpu::TextureFormat::Rgba8Unorm,
+                smoother,
+                true,
+            ),
             window_layout,
             sampler,
             uniform,
@@ -460,8 +542,19 @@ impl Renderer {
     }
 
     /// Uploads this frame. `bounds` is the drawing area in physical pixels, `scale` physical per CSS pixel.
-    pub fn prepare(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, pass: &Pass, bounds: [f32; 4], scale: f32) {
-        let uniforms = Uniforms { scale, encode: if self.encode { 1.0 } else { 0.0 }, ..pass.uniforms };
+    pub fn prepare(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        pass: &Pass,
+        bounds: [f32; 4],
+        scale: f32,
+    ) {
+        let uniforms = Uniforms {
+            scale,
+            encode: if self.encode { 1.0 } else { 0.0 },
+            ..pass.uniforms
+        };
         let environment = [uniforms.environment[0], uniforms.environment[1]];
         if environment != self.environment {
             self.environment = environment;
@@ -482,39 +575,53 @@ impl Renderer {
         queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(&uniforms));
         self.bounds = bounds;
         let [width, height] = uniforms.resolution;
-        let css = [width.round().max(1.0) as u32, height.round().max(1.0) as u32];
-        let canvas = [(width * scale).round().max(1.0) as u32, (height * scale).round().max(1.0) as u32];
+        let css = [
+            width.round().max(1.0) as u32,
+            height.round().max(1.0) as u32,
+        ];
+        let canvas = [
+            (width * scale).round().max(1.0) as u32,
+            (height * scale).round().max(1.0) as u32,
+        ];
         let limit = device.limits().max_texture_dimension_2d as f32;
-        let mask = uniforms.mask_size.map(|side| side.round().clamp(1.0, limit) as u32);
+        let mask = uniforms
+            .mask_size
+            .map(|side| side.round().clamp(1.0, limit) as u32);
         let dew = uniforms.environment[1] == 1.0;
         if self.targets.as_ref().is_none_or(|targets| {
-            targets.css != css || targets.canvas != canvas || targets.mask_size != mask || targets.dew != dew
+            targets.css != css
+                || targets.canvas != canvas
+                || targets.mask_size != mask
+                || targets.dew != dew
         }) {
             self.targets = Some(self.targets_for(device, css, canvas, mask, dew));
             self.condensation.invalidate();
             if let Some(targets) = &self.targets {
-                self.particles.bind(device, &targets.fog[1], &targets.fog[0]);
+                self.particles
+                    .bind(device, &targets.fog[1], &targets.fog[0]);
             }
         }
         if let Some(targets) = &mut self.targets {
-            targets.buildings.prepare(queue, &uniforms);
+            targets.buildings.prepare(queue, &uniforms, pass.paused);
         }
         self.drops.write(device, queue, &pass.drops);
         self.active_snow = uniforms.environment[1] == 2.0;
         self.active_dew = dew;
         if self.active_snow {
             self.snow.prepare(pass);
-            self.particles.snow(device, queue, &uniforms, self.encode, &self.snow.flakes);
+            self.particles
+                .snow(device, queue, &uniforms, self.encode, &self.snow.flakes);
             self.mask_segments.clear();
             self.mask_segments.extend_from_slice(&pass.segments);
             let mask_scale = uniforms.mask_size[0] / width;
-            self.mask_segments.extend(self.snow.fog.iter().map(|segment| {
-                let mut segment = *segment;
-                for value in &mut segment[..5] {
-                    *value *= mask_scale;
-                }
-                segment
-            }));
+            self.mask_segments
+                .extend(self.snow.fog.iter().map(|segment| {
+                    let mut segment = *segment;
+                    for value in &mut segment[..5] {
+                        *value *= mask_scale;
+                    }
+                    segment
+                }));
             self.segments.write(device, queue, &self.mask_segments);
             self.field.write(device, queue, &self.snow.drops);
             if let Some(targets) = &self.targets {
@@ -534,8 +641,11 @@ impl Renderer {
                 lb: rgb(uniforms.lb),
                 lc: rgb(uniforms.lc),
             };
-            let flies = self.fireflies.update([width, height], pass.elapsed, &colors);
-            self.particles.fireflies(device, queue, &uniforms, self.encode, flies);
+            let flies = self
+                .fireflies
+                .update([width, height], pass.elapsed, &colors);
+            self.particles
+                .fireflies(device, queue, &uniforms, self.encode, flies);
             if let Some(drops) = self.condensation.update(
                 [width, height],
                 pass.elapsed,
@@ -572,20 +682,22 @@ impl Renderer {
             if !self.moving_field.drops.is_empty() {
                 self.combined_drops.clear();
                 self.combined_drops.extend_from_slice(&pass.drops);
-                self.combined_drops.extend_from_slice(&self.moving_field.drops);
+                self.combined_drops
+                    .extend_from_slice(&self.moving_field.drops);
                 self.drops.write(device, queue, &self.combined_drops);
             }
             if !self.moving_field.fog.is_empty() {
                 let scale = uniforms.mask_size[0] / width;
                 self.mask_segments.clear();
                 self.mask_segments.extend_from_slice(&pass.segments);
-                self.mask_segments.extend(self.moving_field.fog.iter().map(|segment| {
-                    let mut segment = *segment;
-                    for value in &mut segment[..5] {
-                        *value *= scale;
-                    }
-                    segment
-                }));
+                self.mask_segments
+                    .extend(self.moving_field.fog.iter().map(|segment| {
+                        let mut segment = *segment;
+                        for value in &mut segment[..5] {
+                            *value *= scale;
+                        }
+                        segment
+                    }));
                 self.segments.write(device, queue, &self.mask_segments);
             }
             if let Some(targets) = &self.targets {
@@ -609,8 +721,15 @@ impl Renderer {
     }
 
     /// Draws the glass passes, then the window into `target` within the prepared bounds, clipped to `clip`.
-    pub fn render(&self, encoder: &mut wgpu::CommandEncoder, target: &wgpu::TextureView, clip: [u32; 4]) {
-        let Some(targets) = self.targets.as_ref() else { return };
+    pub fn render(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &wgpu::TextureView,
+        clip: [u32; 4],
+    ) {
+        let Some(targets) = self.targets.as_ref() else {
+            return;
+        };
         self.instanced(encoder, &targets.mask, &self.mask, &self.segments);
         self.instanced(encoder, &targets.drops, &self.drop, &self.drops);
         if targets.field_dirty.swap(false, Ordering::Relaxed) {
@@ -620,7 +739,13 @@ impl Renderer {
         if targets.noise_dirty.swap(false, Ordering::Relaxed) {
             fullscreen(encoder, &targets.noise, &self.noise, &self.noise_bind);
         }
-        for (view, pipeline) in targets.fog.iter().zip(&self.fog).take(if targets.dew { 3 } else { 2 }) {
+        for (view, pipeline) in
+            targets
+                .fog
+                .iter()
+                .zip(&self.fog)
+                .take(if targets.dew { 3 } else { 2 })
+        {
             fullscreen(encoder, view, pipeline, &targets.fog_bind);
         }
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -628,8 +753,11 @@ impl Renderer {
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                 view: target,
                 resolve_target: None,
-                ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
-                            })],
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Load,
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
             depth_stencil_attachment: None,
             timestamp_writes: None,
             occlusion_query_set: None,
@@ -662,7 +790,7 @@ impl Renderer {
                     load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
                     store: wgpu::StoreOp::Store,
                 },
-                            })],
+            })],
             depth_stencil_attachment: None,
             timestamp_writes: None,
             occlusion_query_set: None,
@@ -692,14 +820,24 @@ impl Renderer {
         let fog = [4, 8, if dew { 4 } else { 0 }].map(|div| {
             target_view(
                 device,
-                if div == 0 { [1, 1] } else { canvas.map(|v| v.div_ceil(div)) },
+                if div == 0 {
+                    [1, 1]
+                } else {
+                    canvas.map(|v| v.div_ceil(div))
+                },
                 wgpu::TextureFormat::Rgba16Float,
             )
         });
         let noise = target_view(device, canvas, wgpu::TextureFormat::Rgba8Unorm);
         let mut fog_entries = vec![
-            wgpu::BindGroupEntry { binding: 0, resource: self.uniform.as_entire_binding() },
-            wgpu::BindGroupEntry { binding: 12, resource: wgpu::BindingResource::Sampler(&self.ring_sampler) },
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: self.uniform.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 12,
+                resource: wgpu::BindingResource::Sampler(&self.ring_sampler),
+            },
         ];
         fog_entries.extend(buildings.entries());
         let fog_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -709,14 +847,38 @@ impl Renderer {
         });
         let mut entries = fog_entries;
         entries.extend([
-            wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&mask) },
-            wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&self.sampler) },
-            wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&drops) },
-            wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&field) },
-            wgpu::BindGroupEntry { binding: 13, resource: wgpu::BindingResource::TextureView(&fog[0]) },
-            wgpu::BindGroupEntry { binding: 14, resource: wgpu::BindingResource::TextureView(&fog[1]) },
-            wgpu::BindGroupEntry { binding: 15, resource: wgpu::BindingResource::TextureView(&noise) },
-            wgpu::BindGroupEntry { binding: 17, resource: wgpu::BindingResource::TextureView(&fog[2]) },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::TextureView(&mask),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: wgpu::BindingResource::Sampler(&self.sampler),
+            },
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: wgpu::BindingResource::TextureView(&drops),
+            },
+            wgpu::BindGroupEntry {
+                binding: 4,
+                resource: wgpu::BindingResource::TextureView(&field),
+            },
+            wgpu::BindGroupEntry {
+                binding: 13,
+                resource: wgpu::BindingResource::TextureView(&fog[0]),
+            },
+            wgpu::BindGroupEntry {
+                binding: 14,
+                resource: wgpu::BindingResource::TextureView(&fog[1]),
+            },
+            wgpu::BindGroupEntry {
+                binding: 15,
+                resource: wgpu::BindingResource::TextureView(&noise),
+            },
+            wgpu::BindGroupEntry {
+                binding: 17,
+                resource: wgpu::BindingResource::TextureView(&fog[2]),
+            },
         ]);
         let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("folia-nebbia-window"),
@@ -753,7 +915,10 @@ fn fullscreen(
         color_attachments: &[Some(wgpu::RenderPassColorAttachment {
             view: target,
             resolve_target: None,
-                        ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
+            ops: wgpu::Operations {
+                load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                store: wgpu::StoreOp::Store,
+            },
         })],
         ..Default::default()
     });
@@ -777,49 +942,53 @@ impl Stage<'_> {
         blend: wgpu::BlendState,
         instanced: bool,
     ) -> wgpu::RenderPipeline {
-        const ATTRIBUTES: [wgpu::VertexAttribute; 2] = wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x2];
+        const ATTRIBUTES: [wgpu::VertexAttribute; 2] =
+            wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x2];
         let instances = [wgpu::VertexBufferLayout {
             array_stride: INSTANCE,
             step_mode: wgpu::VertexStepMode::Instance,
             attributes: &ATTRIBUTES,
         }];
-        let pipeline_layout = self.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("folia-nebbia"),
-            bind_group_layouts: &[self.layout],
-            push_constant_ranges: &[],
-        });
-        self.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("folia-nebbia"),
-            layout: Some(&pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: self.module,
-                entry_point: Some(vs),
-                buffers: if instanced { &instances } else { &[] },
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: self.module,
-                entry_point: Some(fs),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format,
-                    blend: Some(blend),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: if instanced {
-                    wgpu::PrimitiveTopology::TriangleStrip
-                } else {
-                    wgpu::PrimitiveTopology::TriangleList
+        let pipeline_layout = self
+            .device
+            .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("folia-nebbia"),
+                bind_group_layouts: &[self.layout],
+                push_constant_ranges: &[],
+            });
+        self.device
+            .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("folia-nebbia"),
+                layout: Some(&pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: self.module,
+                    entry_point: Some(vs),
+                    buffers: if instanced { &instances } else { &[] },
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
                 },
-                ..wgpu::PrimitiveState::default()
-            },
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview: None,
-            cache: None,
-        })
+                fragment: Some(wgpu::FragmentState {
+                    module: self.module,
+                    entry_point: Some(fs),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format,
+                        blend: Some(blend),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                }),
+                primitive: wgpu::PrimitiveState {
+                    topology: if instanced {
+                        wgpu::PrimitiveTopology::TriangleStrip
+                    } else {
+                        wgpu::PrimitiveTopology::TriangleList
+                    },
+                    ..wgpu::PrimitiveState::default()
+                },
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                multiview: None,
+                cache: None,
+            })
     }
 }
 
@@ -830,8 +999,14 @@ fn shader_module(device: &wgpu::Device, source: &str) -> wgpu::ShaderModule {
     })
 }
 
-pub(super) fn layout(device: &wgpu::Device, entries: &[wgpu::BindGroupLayoutEntry]) -> wgpu::BindGroupLayout {
-    device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("folia-nebbia"), entries })
+pub(super) fn layout(
+    device: &wgpu::Device,
+    entries: &[wgpu::BindGroupLayoutEntry],
+) -> wgpu::BindGroupLayout {
+    device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("folia-nebbia"),
+        entries,
+    })
 }
 
 pub(super) fn uniform_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
@@ -878,11 +1053,19 @@ fn instance_buffer(device: &wgpu::Device, capacity: u64) -> wgpu::Buffer {
     })
 }
 
-pub(super) fn target_view(device: &wgpu::Device, size: [u32; 2], format: wgpu::TextureFormat) -> wgpu::TextureView {
+pub(super) fn target_view(
+    device: &wgpu::Device,
+    size: [u32; 2],
+    format: wgpu::TextureFormat,
+) -> wgpu::TextureView {
     device
         .create_texture(&wgpu::TextureDescriptor {
             label: Some("folia-nebbia-glass"),
-            size: wgpu::Extent3d { width: size[0], height: size[1], depth_or_array_layers: 1 },
+            size: wgpu::Extent3d {
+                width: size[0],
+                height: size[1],
+                depth_or_array_layers: 1,
+            },
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
@@ -896,11 +1079,16 @@ pub(super) fn target_view(device: &wgpu::Device, size: [u32; 2], format: wgpu::T
 /// The raindrop sprite with its mip chain; a 1x1 clear texel when the image cannot be read.
 fn sprite_view(device: &wgpu::Device, queue: &wgpu::Queue) -> wgpu::TextureView {
     let empty = [(1, 1, vec![0u8; 4])];
-    let levels: &[(u32, u32, Vec<u8>)] = super::drops::sprite().map_or(&empty, |sprite| &sprite.levels);
+    let levels: &[(u32, u32, Vec<u8>)] =
+        super::drops::sprite().map_or(&empty, |sprite| &sprite.levels);
     let (width, height, _) = &levels[0];
     let texture = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("folia-nebbia-sprite"),
-        size: wgpu::Extent3d { width: *width, height: *height, depth_or_array_layers: 1 },
+        size: wgpu::Extent3d {
+            width: *width,
+            height: *height,
+            depth_or_array_layers: 1,
+        },
         mip_level_count: levels.len() as u32,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
@@ -917,8 +1105,16 @@ fn sprite_view(device: &wgpu::Device, queue: &wgpu::Queue) -> wgpu::TextureView 
                 aspect: wgpu::TextureAspect::All,
             },
             pixels,
-            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(w * 4), rows_per_image: Some(*h) },
-            wgpu::Extent3d { width: *w, height: *h, depth_or_array_layers: 1 },
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(w * 4),
+                rows_per_image: Some(*h),
+            },
+            wgpu::Extent3d {
+                width: *w,
+                height: *h,
+                depth_or_array_layers: 1,
+            },
         );
     }
     texture.create_view(&wgpu::TextureViewDescriptor::default())

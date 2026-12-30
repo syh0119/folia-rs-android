@@ -10,7 +10,10 @@ pub(crate) struct NebbiaAnalysis {
 }
 
 fn rows<'a>(value: &'a Value, key: &str, limit: usize) -> Option<&'a Vec<Value>> {
-    value.get(key)?.as_array().filter(|r| !r.is_empty() && r.len() <= limit)
+    value
+        .get(key)?
+        .as_array()
+        .filter(|r| !r.is_empty() && r.len() <= limit)
 }
 
 fn seconds(v: &Value) -> Option<f64> {
@@ -32,8 +35,12 @@ impl NebbiaAnalysis {
         {
             return Self::default();
         }
-        let Ok(doc) = serde_json::from_str::<Value>(payload) else { return Self::default() };
-        let Some(a) = doc.get("nebbiaAnalysis").filter(|v| v.is_object()) else { return Self::default() };
+        let Ok(doc) = serde_json::from_str::<Value>(payload) else {
+            return Self::default();
+        };
+        let Some(a) = doc.get("nebbiaAnalysis").filter(|v| v.is_object()) else {
+            return Self::default();
+        };
         let beats = rows(a, "beats", 65_536).and_then(|items| {
             let mut events = Vec::with_capacity(items.len());
             let mut prev = -1.;
@@ -45,7 +52,10 @@ impl NebbiaAnalysis {
                 prev = time;
                 events.push(BeatEvent {
                     time,
-                    downbeat: row.get("downbeat").and_then(Value::as_bool).unwrap_or(false),
+                    downbeat: row
+                        .get("downbeat")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
                     rhythmic: row.get("rhythmic").and_then(Value::as_bool),
                     impact: row.get("impact").and_then(strength),
                 });
@@ -63,7 +73,8 @@ impl NebbiaAnalysis {
                 prev = time;
                 hits.times.push(time);
                 hits.strengths.push(strength(row.get("strength")?)?);
-                hits.kinds.push(u8::try_from(row.get("kind")?.as_u64()?).ok()?);
+                hits.kinds
+                    .push(u8::try_from(row.get("kind")?.as_u64()?).ok()?);
             }
             Some(hits)
         });
@@ -72,7 +83,10 @@ impl NebbiaAnalysis {
                 return None;
             }
             let from = u32::try_from(v.get("from")?.as_u64()?).ok()?;
-            let levels: Vec<_> = rows(v, "db", 360_000)?.iter().map(db).collect::<Option<_>>()?;
+            let levels: Vec<_> = rows(v, "db", 360_000)?
+                .iter()
+                .map(db)
+                .collect::<Option<_>>()?;
             let end = from.checked_add(levels.len() as u32)?;
             let mut onsets = Vec::new();
             if let Some(input) = v.get("onsets") {
@@ -88,9 +102,19 @@ impl NebbiaAnalysis {
                     onsets.push(at);
                 }
             }
-            Some(VocalEnvelope { fps: 50, from, top: db(v.get("top")?)?, db: levels, onsets })
+            Some(VocalEnvelope {
+                fps: 50,
+                from,
+                top: db(v.get("top")?)?,
+                db: levels,
+                onsets,
+            })
         });
-        Self { beats, drums, vocal }
+        Self {
+            beats,
+            drums,
+            vocal,
+        }
     }
 
     pub(crate) fn at(&self, heard: f64) -> SmartBeat<'_> {
@@ -121,13 +145,20 @@ mod tests {
         assert!(first.beats.unwrap()[0].downbeat);
         assert_eq!(first.drums.unwrap().times, [1.5]);
         assert_eq!(first.vocal.unwrap().onsets, [11]);
-        assert!(std::ptr::eq(first.drums.unwrap(), a.at(1.51).drums.unwrap()));
+        assert!(std::ptr::eq(
+            first.drums.unwrap(),
+            a.at(1.51).drums.unwrap()
+        ));
         assert_eq!(first.vocal.unwrap().db, [-50., -18.]);
     }
 
     #[test]
     fn bad_analysis_or_ordinary_lyrics_never_make_a_false_beat() {
-        for payload in ["[00:01] lyric", "{}", r#"{"nebbiaAnalysis":{"drums":[{"time":1,"strength":2,"kind":0}]}}"#] {
+        for payload in [
+            "[00:01] lyric",
+            "{}",
+            r#"{"nebbiaAnalysis":{"drums":[{"time":1,"strength":2,"kind":0}]}}"#,
+        ] {
             let a = NebbiaAnalysis::from_payload(payload);
             let frame = a.at(12.3);
             assert!(frame.drums.is_none() && frame.beats.is_none() && frame.vocal.is_none());
@@ -142,15 +173,24 @@ mod tests {
     #[test]
     fn real_kick_fires_once_not_on_paused_redraw_or_backward_seek() {
         let a = NebbiaAnalysis::from_payload(DOC);
-        let colors = super::super::palette::palette(&crate::lumiere_upstream::core::Theme::MIDNIGHT, false);
+        let colors =
+            super::super::palette::palette(&crate::lumiere_upstream::core::Theme::MIDNIGHT, false);
         let values = super::super::tuning::Values::default();
         let mut motion = super::super::beats::Motion::default();
-        let mut step = |t, paused| motion.step(a.at(t), t, [540., 960.], &values, &colors, paused).drops;
+        let mut clock = super::super::SceneClock::default();
+        let mut step = |t, paused| {
+            clock.tick(1. / 60., paused);
+            motion
+                .step(a.at(t), clock, [540., 960.], &values, &colors, paused)
+                .drops
+        };
         let before = step(1.45, false);
         let after = step(1.51, false);
         assert!(after.driven && after.trigger > 0. && after.serial > before.serial);
         assert_eq!(step(1.51, true).serial, after.serial);
         assert_eq!(step(1.45, true).serial, after.serial);
         assert_eq!(step(1.55, true).serial, after.serial);
+        assert_eq!(step(1.57, false).serial, after.serial);
+        assert_eq!(step(9.0, false).serial, after.serial);
     }
 }

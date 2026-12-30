@@ -1,7 +1,9 @@
 use crate::translation_overlay::TranslationLayer;
 use std::time::Instant;
 
+#[cfg(target_os = "android")]
 use ndk::native_window::NativeWindow;
+#[cfg(target_os = "android")]
 use raw_window_handle::{
     AndroidDisplayHandle, AndroidNdkWindowHandle, DisplayHandle, HasDisplayHandle, HasWindowHandle,
     RawDisplayHandle, RawWindowHandle, WindowHandle,
@@ -11,7 +13,7 @@ use crate::backgrounds_upstream::{BgMode, UpstreamBackgroundsEngine};
 use crate::cadenza_upstream::CadenzaCache;
 use crate::cappella_upstream::UpstreamCappellaEngine;
 use crate::claddagh_upstream::CladdaghCache;
-use crate::fonts::{GlyphAtlas, ATLAS_SIZE};
+use crate::fonts::GlyphAtlas;
 use crate::classic::build_classic_frame;
 use crate::lumiere_upstream::UpstreamLumiereEngine;
 use crate::lyrics::{build_song_from_lrc, LyricSong};
@@ -34,6 +36,10 @@ const BLOOM_LEVELS: usize = 4;
 
 pub use crate::modes::{MotionOptions, VisualMode};
 
+#[cfg(all(test, not(target_os = "android")))]
+#[path = "renderer_test.rs"]
+mod tests;
+
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct BloomDownUniforms {
@@ -53,14 +59,17 @@ struct CombineUniforms {
     tint_strength: [f32; 4],
 }
 
+#[cfg(target_os = "android")]
 struct WindowTargetWrapper(AndroidNdkWindowHandle);
 
+#[cfg(target_os = "android")]
 impl HasWindowHandle for WindowTargetWrapper {
     fn window_handle(&self) -> Result<WindowHandle<'_>, raw_window_handle::HandleError> {
         unsafe { Ok(WindowHandle::borrow_raw(RawWindowHandle::AndroidNdk(self.0))) }
     }
 }
 
+#[cfg(target_os = "android")]
 impl HasDisplayHandle for WindowTargetWrapper {
     fn display_handle(&self) -> Result<DisplayHandle<'_>, raw_window_handle::HandleError> {
         unsafe {
@@ -365,11 +374,14 @@ pub struct FoliaRenderer {
     gpu: Option<GpuState>,
     surface: Option<wgpu::Surface<'static>>,
     surface_cfg: Option<wgpu::SurfaceConfiguration>,
+    #[cfg(target_os = "android")]
     _window_keep: Option<NativeWindow>,
     targets: Option<OffscreenTargets>,
 
     atlas: GlyphAtlas,
     song: Option<LyricSong>,
+    diorama_instrumental: Option<LyricSong>,
+    tune_instrumental: Option<LyricSong>,
     nebbia_analysis: NebbiaAnalysis,
     quads_scratch: Vec<QuadInstance>,
     upstream_lumiere: Option<UpstreamLumiereEngine>,
@@ -381,6 +393,7 @@ pub struct FoliaRenderer {
     upstream_metaphor: Option<UpstreamMetaphorEngine>,
     upstream_cappella: Option<UpstreamCappellaEngine>,
     still_cache: StillCache,
+    stage: crate::stage::Stage,
     partita_cache: PartitaCache,
     tilt_cache: TiltCache,
     cadenza_cache: CadenzaCache,
@@ -397,7 +410,10 @@ pub struct FoliaRenderer {
     pub options: MotionOptions,
     pub mode: VisualMode,
     pub bg_mode: BgMode,
-    pub paused: bool,
+    // The clock and host intent survive modes that cannot draw an instrumental.
+    // Only the effective pause state is exposed to the render loop.
+    host_playing: bool,
+    pub(super) paused: bool,
     clock: crate::stability::PlaybackClock,
     audio_env: crate::stability::AudioEnvelope,
     analyser: crate::analyser::Analyser,
@@ -424,10 +440,14 @@ impl FoliaRenderer {
             gpu: None,
             surface: None,
             surface_cfg: None,
+            #[cfg(target_os = "android")]
             _window_keep: None,
             targets: None,
             atlas,
             song: None,
+            diorama_instrumental: None,
+            tune_instrumental: None,
+            stage: Default::default(),
             nebbia_analysis: NebbiaAnalysis::default(),
             quads_scratch: Vec::with_capacity(2048),
             upstream_lumiere: None,
@@ -454,6 +474,7 @@ impl FoliaRenderer {
             options: MotionOptions::default(),
             mode: VisualMode::Lumiere,
             bg_mode: BgMode::Latent,
+            host_playing: false,
             paused: true,
             clock: crate::stability::PlaybackClock::new(0.0),
             audio_env: crate::stability::AudioEnvelope::default(),
@@ -498,7 +519,13 @@ impl FoliaRenderer {
             self.claddagh_cache = Default::default();
             self.monet_cache = Default::default();
         }
+        let was_idle = self.song_duration() <= 0.;
         self.mode = mode;
+        self.paused = !self.host_playing || self.song_duration() <= 0.;
+        if was_idle {
+            self.last_tick = Instant::now();
+        }
+        self.stage.reset_for_mode_change();
         if mode != VisualMode::Lumiere {
             self.upstream_lumiere = None;
         }
@@ -535,6 +562,11 @@ impl FoliaRenderer {
             | VisualMode::Hanabi
             | VisualMode::Machi
             | VisualMode::Metaphor
+            | VisualMode::Pendolo
+            | VisualMode::Miro
+            | VisualMode::Diorama
+            | VisualMode::Tune
+            | VisualMode::Fume
             | VisualMode::Cappella => {
                 self.upstream_bg_hdr = None;
                 if self.upstream_bg.is_none() {
@@ -556,6 +588,15 @@ impl FoliaRenderer {
         }
     }
 
+    // These four entries declare background: false in folia-major. Remember
+    // the host preference so switching back restores it without another JNI call.
+    fn effective_bg_mode(&self) -> BgMode {
+        match self.mode {
+            VisualMode::Still | VisualMode::Machi | VisualMode::Metaphor | VisualMode::Tune => BgMode::Off,
+            _ => self.bg_mode,
+        }
+    }
+
     pub fn set_bg_mode(&mut self, bg: BgMode) {
         if self.bg_mode == bg {
             return;
@@ -574,6 +615,7 @@ impl FoliaRenderer {
         }
     }
 
+    #[cfg(target_os = "android")]
     pub fn set_surface(&mut self, window: NativeWindow, width: u32, height: u32) {
         self.destroy_surface();
         log::info!("Creating Vulkan surface {}x{}...", width, height);
@@ -639,10 +681,11 @@ impl FoliaRenderer {
         self.last_tick = Instant::now();
         self.atlas.dirty = true;
         self.atlas.dirty_min_y = 0;
-        self.atlas.dirty_max_y = ATLAS_SIZE;
+        self.atlas.dirty_max_y = crate::fonts::ATLAS_SIZE;
     }
 
     /// Android may give the same SurfaceHolder a new underlying native window.
+    #[cfg(target_os = "android")]
     pub fn change_surface(&mut self, window: Option<NativeWindow>, width: u32, height: u32) {
         if let Some(new) = window {
             if self._window_keep.as_ref().map(|w| w.ptr()) != Some(new.ptr()) {
@@ -669,6 +712,7 @@ impl FoliaRenderer {
         }
     }
 
+    #[cfg(target_os = "android")]
     pub fn destroy_surface(&mut self) {
         self.targets = None;
         self.surface_cfg = None;
@@ -691,30 +735,53 @@ impl FoliaRenderer {
     }
 
     pub fn song_duration(&self) -> f32 {
-        self.song.as_ref().map_or(0., |song| song.duration)
+        self.song.as_ref().or(match self.mode {
+            VisualMode::Diorama => self.diorama_instrumental.as_ref(),
+            VisualMode::Tune => self.tune_instrumental.as_ref(),
+            _ => None,
+        }).map_or(0., |song| song.duration)
+    }
+
+    fn track_duration(&self) -> f32 {
+        // Both instrumental layouts come from the same validated payload.
+        self.song.as_ref().or(self.diorama_instrumental.as_ref()).map_or(0., |song| song.duration)
     }
 
     pub fn song_time(&self) -> f32 {
-        self.clock.song_time
+        if self.song_duration() > 0. { self.clock.song_time } else { 0. }
+    }
+
+    pub fn set_paused(&mut self, paused: bool) {
+        self.host_playing = !paused;
+        self.paused = paused || self.song_duration() <= 0.;
     }
 
     pub fn set_lyrics(&mut self, lyrics: &str, title: &str, artist: &str, position_sec: f32, duration_ms: u64, is_playing: bool) {
         // Never reuse another track or simulate playback when parsing fails.
         self.song = build_song_from_lrc(lyrics, duration_ms);
+        self.diorama_instrumental = if self.song.is_none() {
+            crate::diorama_upstream::instrumental(lyrics, duration_ms)
+        } else { None };
+        self.tune_instrumental = self.diorama_instrumental.as_ref().map(crate::tune_upstream::instrumental);
         if let Some(song) = &mut self.song { song.fill_track_labels(title, artist); }
         self.nebbia_analysis = NebbiaAnalysis::from_payload(lyrics);
+        self.stage.tune.settings = crate::tune_upstream::Settings::parse(lyrics);
         self.analyser.reset();
         self.audio_env.reset();
         self.last_pcm = None;
         self.last_tick = Instant::now();
-        self.clock.hard_set(position_sec.clamp(0., self.song_duration()));
-        self.paused = !is_playing || self.song.is_none();
+        self.clock.hard_set(position_sec.clamp(0., self.track_duration()));
+        self.set_paused(!is_playing);
     }
 
     pub fn sync_playback(&mut self, position_sec: f32, is_playing: bool) {
-        let Some(song) = &self.song else { return };
-        self.paused = !is_playing;
-        if self.clock.sync(position_sec, song.duration, is_playing) {
+        let duration = self.track_duration();
+        if duration <= 0. { return; }
+        self.set_paused(!is_playing);
+        if self.song_duration() <= 0. {
+            // No frames run here, so a small correction could never converge.
+            self.clock.hard_set(position_sec.clamp(0., duration));
+        } else if self.clock.sync(position_sec, duration, is_playing) {
             self.last_tick = Instant::now();
         }
     }
@@ -742,8 +809,13 @@ impl FoliaRenderer {
         let dt = elapsed.min(0.05);
         self.last_tick = frame_start;
 
-        let Some(song) = self.song.as_ref() else { return false };
+        let Some(song) = self.song.as_ref().or(match self.mode {
+            VisualMode::Diorama => self.diorama_instrumental.as_ref(),
+            VisualMode::Tune => self.tune_instrumental.as_ref(),
+            _ => None,
+        }) else { return false };
         let t = self.clock.advance(dt, song.duration, self.paused);
+        let bg_mode = self.effective_bg_mode();
 
         let (Some(gpu), Some(surface), Some(targets)) =
             (self.gpu.as_mut(), self.surface.as_ref(), self.targets.as_ref())
@@ -797,7 +869,7 @@ impl FoliaRenderer {
                     label: Some("upstream_sonnet_enc"),
                 });
 
-                if self.bg_mode != BgMode::Off {
+                if bg_mode != BgMode::Off {
                     if self.upstream_bg_hdr.is_none() {
                         self.upstream_bg_hdr = Some(UpstreamBackgroundsEngine::new(
                             &gpu.device,
@@ -817,7 +889,7 @@ impl FoliaRenderer {
                             &targets.hdr_view,
                             targets.width,
                             targets.height,
-                            self.bg_mode,
+                            bg_mode,
                             dt,
                             &audio,
                             self.paused,
@@ -825,16 +897,17 @@ impl FoliaRenderer {
                         );
                     }
                 } else {
+                    let bg = Theme::for_options(self.options).background;
                     let _clear = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                        label: Some("sonnet-dark-bg"),
+                        label: Some("sonnet-theme-bg"),
                         color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                             view: &targets.hdr_view,
                             resolve_target: None,
                             ops: wgpu::Operations {
                                 load: wgpu::LoadOp::Clear(wgpu::Color {
-                                    r: 0.012,
-                                    g: 0.013,
-                                    b: 0.018,
+                                    r: f64::from(bg.r) / 255.0,
+                                    g: f64::from(bg.g) / 255.0,
+                                    b: f64::from(bg.b) / 255.0,
                                     a: 1.0,
                                 }),
                                 store: wgpu::StoreOp::Store,
@@ -858,6 +931,9 @@ impl FoliaRenderer {
                     targets.height,
                     post,
                 );
+                TranslationLayer::append(&mut gpu.translation, &gpu.device, &gpu.queue, &mut encoder,
+                    &swap_view, gpu.swap_format, targets.width, targets.height, self.mode, song, t,
+                    self.options, &mut self.atlas);
                 gpu.queue.submit(Some(encoder.finish()));
                 frame.present();
                 self.finish_frame_stats(frame_start, elapsed);
@@ -877,7 +953,7 @@ impl FoliaRenderer {
                 });
                 let has_custom_bg = render_shared_swap_background(
                     gpu, &mut self.upstream_bg, &mut self.pending_cover, &mut encoder, &swap_view,
-                    targets.width, targets.height, self.bg_mode, if self.paused { 0.0 } else { dt }, &audio, self.paused, self.options,
+                    targets.width, targets.height, bg_mode, if self.paused { 0.0 } else { dt }, &audio, self.paused, self.options,
                 );
                 let theme = Theme::for_options(self.options);
                 neb.render(
@@ -889,7 +965,7 @@ impl FoliaRenderer {
                     targets.height,
                     song,
                     t,
-                    dt,
+                    elapsed, // Nebbia caps its scene step at 100 ms, independently of playback.
                     audio.vocal,
                     self.options.font_scale,
                     NebbiaState {
@@ -897,6 +973,9 @@ impl FoliaRenderer {
                         paused: self.paused, smart: self.nebbia_analysis.at(f64::from(t)),
                     },
                 );
+                TranslationLayer::append(&mut gpu.translation, &gpu.device, &gpu.queue, &mut encoder,
+                    &swap_view, gpu.swap_format, targets.width, targets.height, self.mode, song, t,
+                    self.options, &mut self.atlas);
                 gpu.queue.submit(Some(encoder.finish()));
                 frame.present();
                 self.finish_frame_stats(frame_start, elapsed);
@@ -916,7 +995,7 @@ impl FoliaRenderer {
                 });
                 let has_custom_bg = render_shared_swap_background(
                     gpu, &mut self.upstream_bg, &mut self.pending_cover, &mut encoder, &swap_view,
-                    targets.width, targets.height, self.bg_mode, dt, &audio, self.paused, self.options,
+                    targets.width, targets.height, bg_mode, dt, &audio, self.paused, self.options,
                 );
                 lum.render(
                     &gpu.device,
@@ -931,17 +1010,35 @@ impl FoliaRenderer {
                     has_custom_bg,
                     self.options,
                 );
+                TranslationLayer::append(&mut gpu.translation, &gpu.device, &gpu.queue, &mut encoder,
+                    &swap_view, gpu.swap_format, targets.width, targets.height, self.mode, song, t,
+                    self.options, &mut self.atlas);
                 gpu.queue.submit(Some(encoder.finish()));
                 frame.present();
                 self.finish_frame_stats(frame_start, elapsed);
                 return true;
             }
             VisualMode::Still
+            | VisualMode::Pendolo
+            | VisualMode::Miro
+            | VisualMode::Diorama
+            | VisualMode::Tune
+            | VisualMode::Fume
             | VisualMode::Partita
             | VisualMode::Tilt
             | VisualMode::Cadenza
             | VisualMode::Claddagh => {
                 let (inst_count, bg_rgb, enc_label, pass_label) = match self.mode {
+                    VisualMode::Pendolo | VisualMode::Miro | VisualMode::Diorama | VisualMode::Tune | VisualMode::Fume => {
+                        if self.mode == VisualMode::Tune {
+                            self.stage.tune.tick(dt, self.paused);
+                        }
+                        let bg = self.stage.prepare(self.mode, song, t, self.options, w, h, &audio,
+                            &mut self.atlas, &mut self.quads_scratch);
+                        gpu.quads.upload_atlas(&gpu.queue, &mut self.atlas);
+                        let count = gpu.quads.prepare(&gpu.queue, w, h, &self.quads_scratch);
+                        (count, bg, "folio_encoder", "folio_pass")
+                    }
                     VisualMode::Still => {
                         let (still_quads, bg_rgb) = self.still_cache.prepare(
                             song,
@@ -987,6 +1084,8 @@ impl FoliaRenderer {
                         let bg_rgb = self.cadenza_cache.build_frame(
                             song,
                             t,
+                            dt,
+                            self.paused,
                             power,
                             self.options,
                             w,
@@ -1021,9 +1120,9 @@ impl FoliaRenderer {
                 let mut encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
                     label: Some(enc_label),
                 });
-                let has_custom_bg = self.bg_mode != BgMode::Off;
+                let has_custom_bg = bg_mode != BgMode::Off;
                 render_shared_swap_background(gpu, &mut self.upstream_bg, &mut self.pending_cover,
-                    &mut encoder, &swap_view, targets.width, targets.height, self.bg_mode,
+                    &mut encoder, &swap_view, targets.width, targets.height, bg_mode,
                     if self.paused { 0.0 } else { dt }, &audio, self.paused, self.options);
                 {
                     let load_op = if has_custom_bg {
@@ -1088,9 +1187,9 @@ impl FoliaRenderer {
                 let mut encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
                     label: Some("upstream_monet_enc"),
                 });
-                let has_custom_bg = self.bg_mode != BgMode::Off;
+                let has_custom_bg = bg_mode != BgMode::Off;
                 render_shared_swap_background(gpu, &mut self.upstream_bg, &mut self.pending_cover,
-                    &mut encoder, &swap_view, targets.width, targets.height, self.bg_mode,
+                    &mut encoder, &swap_view, targets.width, targets.height, bg_mode,
                     if self.paused { 0.0 } else { dt }, &audio, self.paused, self.options);
                 {
                     let bg_rgb = frame_out.clear_rgb;
@@ -1138,7 +1237,7 @@ impl FoliaRenderer {
                         gpu.swap_format,
                     ));
                 }
-                let has_custom_bg = self.bg_mode != BgMode::Off;
+                let has_custom_bg = bg_mode != BgMode::Off;
                 let ranges = {
                     let tem = self.upstream_tempera.as_mut().unwrap();
                     tem.rebuild_swap_pipeline(&gpu.device, gpu.swap_format);
@@ -1157,7 +1256,7 @@ impl FoliaRenderer {
                     label: Some("upstream_tempera_enc"),
                 });
                 render_shared_swap_background(gpu, &mut self.upstream_bg, &mut self.pending_cover,
-                    &mut encoder, &swap_view, targets.width, targets.height, self.bg_mode,
+                    &mut encoder, &swap_view, targets.width, targets.height, bg_mode,
                     if self.paused { 0.0 } else { dt }, &audio, self.paused, self.options);
                 self.upstream_tempera.as_mut().unwrap().draw_prepared(
                     &gpu.device,
@@ -1186,7 +1285,7 @@ impl FoliaRenderer {
                         gpu.swap_format,
                     ));
                 }
-                let has_custom_bg = self.bg_mode != BgMode::Off;
+                let has_custom_bg = bg_mode != BgMode::Off;
                 let plan = {
                     let han = self.upstream_hanabi.as_mut().unwrap();
                     han.rebuild_swap_pipeline(&gpu.device, gpu.swap_format);
@@ -1208,7 +1307,7 @@ impl FoliaRenderer {
                     label: Some("upstream_hanabi_enc"),
                 });
                 render_shared_swap_background(gpu, &mut self.upstream_bg, &mut self.pending_cover,
-                    &mut encoder, &swap_view, targets.width, targets.height, self.bg_mode,
+                    &mut encoder, &swap_view, targets.width, targets.height, bg_mode,
                     if self.paused { 0.0 } else { dt }, &audio, self.paused, self.options);
                 self.upstream_hanabi.as_mut().unwrap().draw_prepared(
                     &gpu.device,
@@ -1240,12 +1339,12 @@ impl FoliaRenderer {
                         &mut self.atlas,
                     ));
                 }
-                let has_custom_bg = self.bg_mode != BgMode::Off;
+                let has_custom_bg = bg_mode != BgMode::Off;
                 let mut encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
                     label: Some("upstream_machi_enc"),
                 });
                 render_shared_swap_background(gpu, &mut self.upstream_bg, &mut self.pending_cover,
-                    &mut encoder, &swap_view, targets.width, targets.height, self.bg_mode,
+                    &mut encoder, &swap_view, targets.width, targets.height, bg_mode,
                     if self.paused { 0.0 } else { dt }, &audio, self.paused, self.options);
                 let swap_is_srgb = gpu.swap_format.is_srgb();
                 let machi = self.upstream_machi.as_mut().unwrap();
@@ -1287,12 +1386,12 @@ impl FoliaRenderer {
                         aspect,
                     ));
                 }
-                let has_custom_bg = self.bg_mode != BgMode::Off;
+                let has_custom_bg = bg_mode != BgMode::Off;
                 let mut encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
                     label: Some("upstream_metaphor_enc"),
                 });
                 render_shared_swap_background(gpu, &mut self.upstream_bg, &mut self.pending_cover,
-                    &mut encoder, &swap_view, targets.width, targets.height, self.bg_mode,
+                    &mut encoder, &swap_view, targets.width, targets.height, bg_mode,
                     if self.paused { 0.0 } else { dt }, &audio, self.paused, self.options);
                 let swap_is_srgb = gpu.swap_format.is_srgb();
                 let metaphor = self.upstream_metaphor.as_mut().unwrap();
@@ -1337,12 +1436,12 @@ impl FoliaRenderer {
                 {
                     capp.set_cover_art(&gpu.device, &gpu.queue, &rgba, cw, ch);
                 }
-                let has_custom_bg = self.bg_mode != BgMode::Off;
+                let has_custom_bg = bg_mode != BgMode::Off;
                 let mut encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
                     label: Some("upstream_cappella_enc"),
                 });
                 render_shared_swap_background(gpu, &mut self.upstream_bg, &mut self.pending_cover,
-                    &mut encoder, &swap_view, targets.width, targets.height, self.bg_mode,
+                    &mut encoder, &swap_view, targets.width, targets.height, bg_mode,
                     if self.paused { 0.0 } else { dt }, &audio, self.paused, self.options);
                 let swap_is_srgb = gpu.swap_format.is_srgb();
                 let cappella = self.upstream_cappella.as_mut().unwrap();
@@ -1357,6 +1456,7 @@ impl FoliaRenderer {
                     t,
                     self.options,
                     &mut self.atlas,
+                    &gpu.quads,
                     has_custom_bg,
                     swap_is_srgb,
                 );
@@ -1398,7 +1498,7 @@ impl FoliaRenderer {
             label: Some("folia_classic_enc"),
         });
 
-        let use_shared_background = self.bg_mode != BgMode::Off;
+        let use_shared_background = bg_mode != BgMode::Off;
         if use_shared_background {
             if self.upstream_bg_hdr.is_none() {
                 self.upstream_bg_hdr = Some(UpstreamBackgroundsEngine::new(
@@ -1419,7 +1519,7 @@ impl FoliaRenderer {
                     &targets.hdr_view,
                     targets.width,
                     targets.height,
-                    self.bg_mode,
+                    bg_mode,
                     dt,
                     &audio,
                     self.paused,
@@ -1615,6 +1715,9 @@ impl FoliaRenderer {
             rpass.draw(0..3, 0..1);
         }
 
+        TranslationLayer::append(&mut gpu.translation, &gpu.device, &gpu.queue, &mut encoder,
+            &swap_view, gpu.swap_format, targets.width, targets.height, self.mode, song, t,
+            self.options, &mut self.atlas);
         gpu.queue.submit(Some(encoder.finish()));
         frame.present();
         self.finish_frame_stats(frame_start, elapsed);

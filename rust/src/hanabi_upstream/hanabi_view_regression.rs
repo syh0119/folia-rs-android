@@ -65,3 +65,85 @@ fn live_beat_particles_do_not_transform_prepared_lyrics_or_camera() {
         assert!(extra_particles, "live-onset particles were removed with camera vibration");
     }
 }
+
+#[test]
+fn hanabi_split_preserves_display_gaps_and_never_borrows_the_next_word() {
+    let input = r#"{"title":"Test","lines":[
+        {"t":10100,"d":3500,"x":"I hear the morning calling"}]}"#;
+    let song = crate::lyrics::build_song_from_lrc(input, 25_000).unwrap();
+    let program = build_program(&song, &all_profiles());
+    let lines: Vec<_> = program.paragraphs.iter().flat_map(|p| &p.shots)
+        .filter_map(|s| s.line.as_ref()).collect();
+    assert_eq!(lines.len(), 2);
+    for (line, expected) in lines.iter().zip(["I hear the ", "morning calling"]) {
+        assert_eq!(line.full_text, expected);
+        let visible: String = line.segments.iter().map(|s| s.text.as_str()).collect();
+        assert_eq!(visible, expected);
+        let glyphs: String = line.segments.iter().flat_map(|s| &s.chars).map(|g| g.ch.as_str()).collect();
+        assert_eq!(glyphs, expected);
+    }
+    assert!((lines[0].end - 11.446154).abs() < 1e-5);
+    assert!((lines[1].start - 11.580769).abs() < 1e-5);
+    assert_eq!(lines[1].segments.iter().map(|s| s.text.as_str()).collect::<Vec<_>>(),
+        ["morning", " ", "calling"]);
+}
+
+#[test]
+fn hanabi_display_graphemes_keep_syllables_spaces_and_repeated_words() {
+    let input = r#"{"title":"Test","lines":[{"t":0,"d":3000,"x":"áb, áb 👩‍🚀",
+        "w":[{"t":0,"d":1000,"x":"áb","syllables":[
+                {"t":0,"d":120,"x":"á"},{"t":120,"d":880,"x":"b"}]},
+             {"t":1400,"d":800,"x":"áb"},{"t":2500,"d":500,"x":"👩‍🚀"}]}]}"#;
+    let song = crate::lyrics::build_song_from_lrc(input, 4_000).unwrap();
+    let program = build_program(&song, &all_profiles());
+    let row = program.paragraphs.iter().flat_map(|p| &p.shots).find_map(|s| s.line.as_ref()).unwrap();
+    let glyphs: Vec<_> = row.segments.iter().flat_map(|s| &s.chars).collect();
+    assert_eq!(glyphs.iter().map(|c| c.ch.as_str()).collect::<Vec<_>>(),
+        ["á", "b", ",", " ", "á", "b", " ", "👩‍🚀"]);
+    assert!((glyphs[1].start - 0.12).abs() < 1e-5);
+    assert!((glyphs[4].start - 1.4).abs() < 1e-5);
+    assert!((glyphs[7].start - 2.5).abs() < 1e-5);
+}
+
+#[test]
+fn hanabi_scene_cache_tracks_font_background_and_tuning_but_not_subtitle_scale() {
+    let options = MotionOptions::default();
+    let tuning = HanabiTuning::default();
+    let base = SceneKey::new(960, 540, options, false, &tuning);
+    for other in [
+        MotionOptions { serif: !options.serif, ..options },
+        MotionOptions { bold: !options.bold, ..options },
+        MotionOptions { daylight: !options.daylight, ..options },
+    ] {
+        assert!(base != SceneKey::new(960, 540, other, false, &tuning));
+    }
+    let subtitle_scale = MotionOptions { font_scale: 1.25, ..options };
+    assert!(base == SceneKey::new(960, 540, subtitle_scale, false, &tuning));
+    assert!(base != SceneKey::new(960, 540, options, true, &tuning));
+    assert!(base != SceneKey::new(960, 540, options, false,
+        &HanabiTuning { rise_speed: 0., ..tuning }));
+    assert!(base == SceneKey::new(960, 540, options, false, &tuning));
+}
+
+#[test]
+fn hanabi_rapid_cuts_keep_exit_windows_finite() {
+    let song = crate::lyrics::build_song_from_lrc(r#"{"title":"Fast","lines":[
+        {"t":0,"d":100,"x":"A"},{"t":100,"d":150,"x":"B"},{"t":250,"d":900,"x":"C"}
+    ]}"#, 2000).unwrap();
+    let profiles = all_profiles();
+    let program = build_program(&song, &profiles);
+    let p = &program.paragraphs[0];
+    assert_eq!(p.shots.len(), 3);
+    let timeline = build_timeline(p, &profiles, "Fast:hanabi-p0", 540., 1., 1., program.spin_direction);
+    for (i, t) in timeline.shots.iter().enumerate() {
+        assert!(t.exit_at.is_finite() && t.exit_at >= t.enter_at + 0.3);
+        if i < 2 {
+            assert!((t.exit_at - (t.end - 0.15).max(t.enter_at + 0.3)).abs() < 0.0001);
+        }
+        assert!(t.exit_duration.is_finite() && t.exit_duration > 0.);
+        for q in [t.start, t.end, t.enter_at, t.exit_at] {
+            assert!(timeline.camera(q).scale.is_finite());
+            assert!(timeline.spin(q).is_finite() && timeline.rise(q).is_finite());
+        }
+    }
+}

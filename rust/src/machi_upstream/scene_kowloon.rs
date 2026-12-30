@@ -1,4 +1,5 @@
-//! 1:1 Kowloon (Walled City Alley) 3D diorama scene builder from `createMachiRuntime.js` (L7685-10654).
+//! Kowloon alley. Dimensions in meters, with +z facing the street.
+//! Keep the facade, floor plan and signs in the same frame as layout.ts.
 
 use std::collections::BTreeMap;
 
@@ -18,25 +19,30 @@ use crate::machi_upstream::scene_common::{
 use crate::machi_upstream::text_atlas::SignUvRects;
 
 const VS: f32 = std::f32::consts::PI / 180.0;
-const GROUND_Y: f32 = 0.04;
-const FLOOR_Y: f32 = 0.14;
-const BAR_X0: f32 = -2.25;
-const BAR_X1: f32 = 2.65;
-const BAR_BACK: f32 = -2.05;
-const BAR_GLASS: f32 = -1.78;
-const BAR_FRONT: f32 = -1.7;
-const BAR_CEIL: f32 = 2.8;
-const BAR_DOOR: [f32; 2] = [0.85, 1.75];
+const GROUND_Y: f32 = 0.02;
+const FLOOR_Y: f32 = 0.06;
+const FIRST_FLOOR: f32 = 3.0;
+const FLOOR_HEIGHT: f32 = 1.0;
+const BAR_X0: f32 = -0.1;
+const BAR_X1: f32 = 4.3;
+const BAR_BACK: f32 = -4.2;
+const BAR_GLASS: f32 = -1.62;
+const BAR_FRONT: f32 = -1.5;
+const BAR_CEIL: f32 = 2.95;
+const BAR_DOOR: [f32; 2] = [3.3, 4.2];
+const COUNTER: [f32; 5] = [0.2, 3., -3.4, -2.85, 1.05];
 
-const SCREEN_POS: [f32; 3] = [-0.35, 1.65, -1.66];
-const SCREEN_W: f32 = 2.1;
-const SCREEN_H: f32 = 1.05;
-const TICKER_POS: [f32; 3] = [-0.35, 2.38, -1.66];
-const TICKER_W: f32 = 2.1;
-const TICKER_H: f32 = 0.19;
-const BARSIGN_POS: [f32; 3] = [0.2, 2.74, -1.65];
-const BARSIGN_W: f32 = 3.6;
-const BARSIGN_H: f32 = 0.45;
+const SCREEN_POS: [f32; 3] = [2.1, 4.22, -1.38];
+const SCREEN_W: f32 = 4.2;
+const SCREEN_H: f32 = 1.8;
+const TICKER_POS: [f32; 3] = [2.1, 3.09, -1.41];
+const TICKER_W: f32 = 4.2;
+const TICKER_H: f32 = 0.17;
+const BARSIGN_POS: [f32; 3] = [2.1, 2.68, -1.38];
+const BARSIGN_W: f32 = 3.9;
+const BARSIGN_H: f32 = 0.46;
+
+pub(super) mod blocks;
 
 #[derive(Clone, Copy)]
 struct BlockDef {
@@ -50,28 +56,21 @@ struct BlockDef {
     hollow: Option<[f32; 4]>, // [x0, x1, y1, z0]
 }
 
-const BLOCKS: [BlockDef; 9] = [
-    BlockDef { name: "L0", x0: -5.8, x1: -3.25, z0: -5.8, z1: -1.8, h: 6.4, wall: "wallA", hollow: None },
-    BlockDef { name: "L1", x0: -5.7, x1: -3.2, z0: -1.8, z1: -0.2, h: 5.5, wall: "wallB", hollow: None },
-    BlockDef { name: "L2", x0: -5.8, x1: -3.15, z0: -0.2, z1: 1.3, h: 7.4, wall: "wallC", hollow: None },
-    BlockDef { name: "L3", x0: -5.7, x1: -3.25, z0: 1.3, z1: 2.95, h: 4.8, wall: "wallD", hollow: None },
-    BlockDef { name: "L4", x0: -5.8, x1: -3.2, z0: 2.95, z1: 4.55, h: 6.2, wall: "wallA", hollow: None },
-    BlockDef { name: "L5", x0: -5.7, x1: -3.75, z0: 4.55, z1: 5.8, h: 5.0, wall: "wallE", hollow: None },
-    BlockDef { name: "B0", x0: -3.25, x1: -1.65, z0: -5.8, z1: -1.8, h: 5.8, wall: "wallD", hollow: None },
-    BlockDef { name: "B0b", x0: -1.65, x1: -0.25, z0: -5.8, z1: -2.05, h: 5.8, wall: "wallE", hollow: None },
-    BlockDef { name: "B1", x0: -0.25, x1: 4.2, z0: -5.8, z1: -2.05, h: 6.5, wall: "wallB", hollow: Some([-2.25, 2.65, 2.8, -2.05]) },
+const BLOCKS: [BlockDef; 10] = [
+    BlockDef { name: "L0", x0: -6., x1: -3., z0: -6., z1: -1.8, h: 6.9, wall: "wallA", hollow: None },
+    BlockDef { name: "L1", x0: -6., x1: -3.35, z0: -1.8, z1: -0.2, h: 7.3, wall: "wallB", hollow: None },
+    BlockDef { name: "L2", x0: -6., x1: -3.6, z0: -0.2, z1: 1.3, h: 6.6, wall: "wallD", hollow: None },
+    BlockDef { name: "L3", x0: -6., x1: -3.2, z0: 1.3, z1: 2.9, h: 6.2, wall: "wallC", hollow: None },
+    BlockDef { name: "L4", x0: -6., x1: -3.45, z0: 2.9, z1: 4.5, h: 5.2, wall: "wallE", hollow: None },
+    BlockDef { name: "L5", x0: -6., x1: -3.75, z0: 4.5, z1: 6., h: 4., wall: "wallD", hollow: None },
+    BlockDef { name: "B0", x0: -3., x1: -1.6, z0: -6., z1: -1.8, h: 6.4, wall: "wallE", hollow: None },
+    BlockDef { name: "B0b", x0: -1.6, x1: -0.3, z0: -6., z1: -2.05, h: 7., wall: "wallC", hollow: None },
+    BlockDef { name: "B1", x0: -0.3, x1: 4.5, z0: -6., z1: BAR_FRONT, h: 6.2, wall: "wallA",
+        hollow: Some([BAR_X0, BAR_X1, BAR_CEIL, BAR_BACK]) },
+    BlockDef { name: "B2", x0: 4.5, x1: 6., z0: -6., z1: -2.3, h: 5.4, wall: "wallB", hollow: None },
 ];
 
-const BLOCK_B2: BlockDef = BlockDef {
-    name: "B2",
-    x0: 4.2,
-    x1: 5.95,
-    z0: -5.8,
-    z1: -2.1,
-    h: 5.2,
-    wall: "wallC",
-    hollow: None,
-};
+pub(super) mod signs;
 
 struct SignBoardDef {
     axis_x: bool,
@@ -84,11 +83,10 @@ struct SignBoardDef {
     role: u8, // 0=shop, 1=artist
 }
 
-const HANG_SIGNS: [SignBoardDef; 9] = [
-    SignBoardDef { axis_x: true, wall: -3.2, tip: -1.5, y0: 2.95, y1: 5.8, at: 0.75, vertical: true, role: 1 },
-    SignBoardDef { axis_x: true, wall: -3.25, tip: -1.9, y0: 3.15, y1: 4.05, at: -0.95, vertical: false, role: 0 },
-    SignBoardDef { axis_x: false, wall: -2.05, tip: -1.25, y0: 3.2, y1: 4.9, at: 1.55, vertical: true, role: 0 },
-    SignBoardDef { axis_x: false, wall: -2.05, tip: -1.3, y0: 3.6, y1: 5.4, at: 3.1, vertical: true, role: 0 },
+const HANG_SIGNS: [SignBoardDef; 8] = [
+    SignBoardDef { axis_x: true, wall: -3.45, tip: -2.65, y0: 2.95, y1: 4.75, at: 3.65, vertical: true, role: 1 },
+    SignBoardDef { axis_x: true, wall: -3.6, tip: -1.35, y0: 5.15, y1: 5.95, at: 0.55, vertical: false, role: 0 },
+    SignBoardDef { axis_x: true, wall: -3.35, tip: -2.67, y0: 3.3, y1: 5.5, at: -0.85, vertical: true, role: 0 },
     SignBoardDef { axis_x: true, wall: -3.2, tip: -1.45, y0: 3.45, y1: 4.2, at: 2.25, vertical: false, role: 0 },
     SignBoardDef { axis_x: true, wall: -3.2, tip: -1.95, y0: 4.45, y1: 5.05, at: 1.5, vertical: false, role: 0 },
     SignBoardDef { axis_x: true, wall: -3.75, tip: -3.1, y0: 2.6, y1: 3.75, at: 5.25, vertical: true, role: 0 },
@@ -98,15 +96,40 @@ const HANG_SIGNS: [SignBoardDef; 9] = [
 
 const HOLO_POS: [f32; 3] = [0.9, 3.0, 2.3];
 const HOLO_ROT_Y: f32 = 30.0 * VS;
+const BILLBOARD: [f32; 5] = [-0.05, 2.45, -2.15, 6.6, 7.5];
 const STALL: [f32; 7] = [4.1, 5.85, 1.3, 2.25, 1.0, 2.1, 2.35]; // x0, x1, z0, z1, counter, back, canopy
 const POLE: [f32; 5] = [5.55, -1.15, 7.0, 1.25, 5.05]; // x, z, h, arm, lampY
+
+pub(super) const BOTTLES: [(&str, &str); 7] = [
+    ("bottleAmber", "#c98a3a"), ("bottleGreen", "#2f6b45"), ("bottleClear", "#d9e4e8"),
+    ("bottleBlue", "#3d6fb6"), ("bottleRed", "#a8323a"), ("bottleGold", "#e0b84f"), ("bottleBrown", "#7a4a2a"),
+];
+
+fn bar_bottles(seed: &str) -> Vec<ColoredBoxInstance> {
+    let mut rng = SeedRng::from_str(&format!("kowloon:bar:{seed}"));
+    let mut result = Vec::new();
+    for y in [1.05, 1.55, 2.05] {
+        let mut x = BAR_X0 as f64 + 0.35 + 0.08;
+        while x < COUNTER[1] as f64 + 0.15 - 0.08 {
+            if rng.next_unit() > 0.12 {
+                let z = BAR_BACK + 0.17 + rng.range(-0.03, 0.03);
+                let h = rng.range(0.2, 0.34);
+                result.push(ColoredBoxInstance {
+                    mat: Mat4::from_translation(Vec3::new(x as f32, y, z)) * Mat4::from_scale(Vec3::new(1., h, 1.)),
+                    color_role: BOTTLES[(rng.next_unit() * BOTTLES.len() as f64) as usize].0,
+                    shade: 1.0,
+                });
+            }
+            x += 0.1 + rng.next_unit() * 0.05;
+        }
+    }
+    result
+}
 
 pub fn build_kowloon_stage(seed: &str, uvs: &SignUvRects) -> BuiltMachiStage {
     let mut rng = SeedRng::from_str(&format!("kowloon:{seed}"));
     let puddle_offset = [rng.range(-40.0, 40.0), rng.range(-40.0, 40.0)];
     let puddle_amount = rng.range(0.5, 0.75);
-    let wind_yaw = rng.range(-0.6, 0.6);
-    let wind_slant = rng.range(0.06, 0.18);
 
     let mut toon_batches = Vec::new();
     build_plinth(&mut toon_batches);
@@ -145,202 +168,7 @@ pub fn build_kowloon_stage(seed: &str, uvs: &SignUvRects) -> BuiltMachiStage {
         puddle_bias: 0.0,
     }];
 
-    // Walled City Blocks + Windows + ACs + Cages + Laundry + Rooftop Tanks/Antennas (`_c`)
-    let all_blocks: Vec<BlockDef> = BLOCKS.iter().copied().chain(std::iter::once(BLOCK_B2)).collect();
-    let mut lit_win_insts = Vec::new();
-    let mut dark_win_insts = Vec::new();
-    let mut laundry_insts = Vec::new();
-    let win_colors = ["barBack", "cafeLight", "shopGlow", "pharmacy", "neonPink", "neonCyan"];
-    let laundry_colors = ["white", "brand0", "stopRed", "caution", "neonPink", "brand2", "metal", "stallGreen"];
-
-    let inside_any_block = |p: Vec3| -> bool {
-        all_blocks.iter().any(|b| {
-            p.x > b.x0 + 0.01 && p.x < b.x1 - 0.01 && p.z > b.z0 + 0.01 && p.z < b.z1 - 0.01 && p.y < b.h - 0.01
-        })
-    };
-
-    let mut brng = SeedRng::from_str(&format!("kowloon:blocks:{seed}"));
-    for b in &all_blocks {
-        let wall = add_to_role(&mut map, b.wall, true, true);
-        if let Some(h) = b.hollow {
-            push_box_bounds(wall, b.x0, b.x1, h[2], b.h, b.z0, b.z1, 0.02);
-            push_box_bounds(wall, b.x0, b.x1, 0.0, h[2], b.z0, h[3], 0.02);
-            push_box_bounds(wall, b.x0, h[0], 0.0, h[2], h[3], b.z1, 0.02);
-            push_box_bounds(wall, h[1], b.x1, 0.0, h[2], h[3], b.z1, 0.02);
-        } else {
-            push_box_bounds(wall, b.x0, b.x1, 0.0, b.h, b.z0, b.z1, 0.02);
-        }
-
-        // 3 exposed faces: +Z, +X, -X
-        let faces = [
-            (Vec3::new(b.x0, 0.0, b.z1), Vec3::X, Vec3::Z, b.x1 - b.x0, 0.0f32),
-            (Vec3::new(b.x1, 0.0, b.z1), Vec3::NEG_Z, Vec3::X, b.z1 - b.z0, std::f32::consts::FRAC_PI_2),
-            (Vec3::new(b.x0, 0.0, b.z0), Vec3::Z, Vec3::NEG_X, b.z1 - b.z0, -std::f32::consts::FRAC_PI_2),
-        ];
-        for (origin, along, normal, width, rot_y) in faces {
-            let face_pt = |a: f32, y: f32, n_off: f32| origin + along * a + Vec3::Y * y + normal * n_off;
-            let mid = face_pt(width * 0.5, b.h - 0.5, 0.2);
-            let outer = mid.x.abs() > 6.0 || mid.z.abs() > 6.0;
-
-            let mut fy = 2.85f32;
-            while fy < b.h - 0.3 {
-                let sm = Mat4::from_translation(face_pt(width * 0.5, fy, 0.0)) * Mat4::from_rotation_y(rot_y);
-                push_rounded_box(add_to_role(&mut map, "slab", true, false), width, 0.06, 0.1, 0.0, 1, sm);
-                if !outer && brng.next_f32() < 0.14 {
-                    let sw = (width - 0.2).min(0.9 + brng.next_f32() * 1.6);
-                    let so = 0.1 + sw * 0.5 + brng.next_f32() * (width - 0.2 - sw).max(0.0);
-                    let sp = face_pt(so, fy + 0.05, 0.06);
-                    if !inside_any_block(face_pt(so, fy + 0.1, 0.15)) {
-                        let stm = Mat4::from_translation(sp) * Mat4::from_rotation_y(rot_y);
-                        let (role, bg) = if brng.next_f32() < 0.55 { ("neonPink", 1) } else { ("neonCyan", 2) };
-                        push_rounded_box(glow_map.entry((role, bg, true)).or_default(), sw, 0.035, 0.03, 0.0, 1, stm);
-                    }
-                }
-                fy += 1.35;
-            }
-
-            // Pipes
-            let cols = (((width - 0.2) / 0.64).floor() as usize).max(1);
-            let col_w = width / cols as f32;
-            let pipe_cnt = 1 + (brng.next_f32() * 2.0) as usize;
-            for _ in 0..pipe_cnt {
-                let u = brng.next_f32();
-                let ax = if cols > 1 { (1 + (u * (cols - 1) as f32) as usize) as f32 * col_w } else if u < 0.5 { 0.12 } else { width - 0.12 };
-                if !inside_any_block(face_pt(ax, b.h - 0.4, 0.12)) {
-                    let pbase = face_pt(ax, 0.0, 0.09);
-                    push_cylinder_at(add_to_role(&mut map, "pipe", true, false), 0.045, 0.045, b.h - 0.1, [pbase.x, 0.0, pbase.z], 6);
-                }
-            }
-
-            // Window bays + cages + ACs + bamboo laundry
-            let mut wy = 2.85f32;
-            while wy + 0.85 <= b.h - 0.15 {
-                for ci in 0..cols {
-                    let hx = (ci as f32 + 0.5) * col_w + (brng.next_f32() - 0.5) * 0.08;
-                    let cy = wy + 0.55;
-                    if inside_any_block(face_pt(hx, cy, 0.12)) || (b.name == "B1" && cy < 3.0) {
-                        continue;
-                    }
-                    let fm = Mat4::from_translation(face_pt(hx, cy, 0.0)) * Mat4::from_rotation_y(rot_y);
-                    push_rounded_box(add_to_role(&mut map, "windowFrame", true, false), 0.46, 0.6, 0.06, 0.0, 1, fm);
-                    let sm = Mat4::from_translation(face_pt(hx, cy - 0.31, 0.02)) * Mat4::from_rotation_y(rot_y);
-                    push_rounded_box(add_to_role(&mut map, "slab", true, false), 0.52, 0.04, 0.12, 0.0, 1, sm);
-
-                    let win_m = Mat4::from_scale_rotation_translation(
-                        Vec3::new(0.36, 0.48, 1.0),
-                        Quat::from_rotation_y(rot_y),
-                        face_pt(hx, cy, 0.035),
-                    );
-                    if brng.next_f32() < 0.46 {
-                        lit_win_insts.push(ColoredBoxInstance {
-                            mat: win_m,
-                            color_role: win_colors[(brng.next_f32() * 6.0) as usize % 6],
-                            shade: 1.0,
-                        });
-                    } else {
-                        dark_win_insts.push(ColoredBoxInstance {
-                            mat: win_m,
-                            color_role: "windowDark",
-                            shade: 1.0,
-                        });
-                    }
-
-                    if !outer {
-                        let roll = brng.next_f32();
-                        if roll < 0.34 {
-                            // Window cage
-                            let role = if brng.next_f32() < 0.35 { "rust" } else { "cage" };
-                            let cg = add_to_role(&mut map, role, true, false);
-                            let cm = Mat4::from_translation(face_pt(hx, cy, 0.12)) * Mat4::from_rotation_y(rot_y);
-                            push_rounded_box(cg, 0.54, 0.03, 0.24, 0.0, 1, cm * Mat4::from_translation(Vec3::new(0.0, 0.34, 0.0)));
-                            push_rounded_box(cg, 0.54, 0.03, 0.24, 0.0, 1, cm * Mat4::from_translation(Vec3::new(0.0, -0.34, 0.0)));
-                            for bx in [-0.25f32, -0.125, 0.0, 0.125, 0.25] {
-                                push_rounded_box(cg, 0.02, 0.68, 0.02, 0.0, 1, cm * Mat4::from_translation(Vec3::new(bx, 0.0, 0.12)));
-                            }
-                        } else if roll < 0.68 {
-                            // AC unit + drip
-                            let ay = cy - 0.57;
-                            let acm = Mat4::from_translation(face_pt(hx, ay, 0.16)) * Mat4::from_rotation_y(rot_y);
-                            push_rounded_box(add_to_role(&mut map, "ac", true, false), 0.42, 0.3, 0.32, 0.0, 1, acm);
-                            let agm = Mat4::from_translation(face_pt(hx - 0.04, ay, 0.325)) * Mat4::from_rotation_y(rot_y);
-                            push_rounded_box(add_to_role(&mut map, "acGrille", true, false), 0.28, 0.2, 0.02, 0.0, 1, agm);
-                            if drips.len() < 28 && brng.next_f32() < 0.6 {
-                                let dp = face_pt(hx + 0.12, ay - 0.15, 0.3);
-                                drips.push(DripSpec {
-                                    x: dp.x,
-                                    z: dp.z,
-                                    from: ay - 0.15,
-                                    to: GROUND_Y,
-                                    period: 1.4 + brng.next_f32() * 2.2,
-                                    phase: brng.next_f32(),
-                                });
-                            }
-                        } else if roll < 0.80 {
-                            // Bamboo laundry pole + clothes
-                            let ly = cy + 0.38;
-                            push_segment_tube(add_to_role(&mut map, "bamboo", false, false), face_pt(hx, ly, 0.02), face_pt(hx, ly, 0.95), 0.014, 5);
-                            for li in 0..2 {
-                                let cw = 0.18 + brng.next_f32() * 0.1;
-                                let ch = 0.28 + brng.next_f32() * 0.16;
-                                let lp = face_pt(hx, ly - ch * 0.5 - 0.01, 0.26 + li as f32 * 0.34);
-                                laundry_insts.push(ColoredBoxInstance {
-                                    mat: Mat4::from_scale_rotation_translation(
-                                        Vec3::new(cw, ch, 0.018),
-                                        Quat::from_rotation_y(rot_y + std::f32::consts::FRAC_PI_2),
-                                        lp,
-                                    ),
-                                    color_role: laundry_colors[(brng.next_f32() * 8.0) as usize % 8],
-                                    shade: 1.0,
-                                });
-                            }
-                        }
-                    }
-                }
-                wy += 1.35;
-            }
-        }
-
-        // Roof & Parapets + Rooftop Tanks/Antennas/Shacks
-        let rh = b.h;
-        push_box_bounds(add_to_role(&mut map, "roofTar", true, false), b.x0 + 0.06, b.x1 - 0.06, rh, rh + 0.03, b.z0 + 0.06, b.z1 - 0.06, 0.01);
-        let par = add_to_role(&mut map, "slab", true, false);
-        push_box_bounds(par, b.x0, b.x1, rh, rh + 0.26, b.z1 - 0.08, b.z1, 0.01);
-        push_box_bounds(par, b.x0, b.x1, rh, rh + 0.26, b.z0, b.z0 + 0.08, 0.01);
-        push_box_bounds(par, b.x0, b.x0 + 0.08, rh, rh + 0.26, b.z0, b.z1, 0.01);
-        push_box_bounds(par, b.x1 - 0.08, b.x1, rh, rh + 0.26, b.z0, b.z1, 0.01);
-
-        let r_base = rh + 0.03;
-        let mut rx = b.x0 + 0.6;
-        while rx < b.x1 - 0.4 {
-            let mut rz = b.z0 + 0.6;
-            while rz < b.z1 - 0.4 {
-                let px = (rx + (brng.next_f32() - 0.5) * 0.4).clamp(b.x0 + 0.45, b.x1 - 0.45);
-                let pz = (rz + (brng.next_f32() - 0.5) * 0.4).clamp(b.z0 + 0.45, b.z1 - 0.45);
-                let roll = brng.next_f32();
-                if roll < 0.22 {
-                    for &(ox, oz) in &[(-0.22f32, -0.22f32), (0.22, -0.22), (-0.22, 0.22), (0.22, 0.22)] {
-                        push_box_sized(add_to_role(&mut map, "antenna", true, false), [0.05, 0.36, 0.05], [px + ox, r_base, pz + oz], 0.0, 0.0);
-                    }
-                    push_cylinder_at(add_to_role(&mut map, "tank", true, false), 0.33, 0.33, 0.6, [px, r_base + 0.36, pz], 14);
-                } else if roll < 0.36 && b.x1 - b.x0 > 1.6 && b.z1 - b.z0 > 1.6 {
-                    let srole = if brng.next_f32() < 0.5 { "wallD" } else { "shutter" };
-                    push_box_sized(add_to_role(&mut map, srole, true, false), [1.0, 0.85, 0.85], [px, r_base, pz], 0.02, 0.0);
-                    push_box_sized(add_to_role(&mut map, "roofTar", true, false), [1.12, 0.05, 0.98], [px, r_base + 0.85, pz], 0.01, 0.0);
-                } else if roll < 0.68 {
-                    let ah = 0.9 + brng.next_f32() * 0.6;
-                    push_cylinder_at(add_to_role(&mut map, "antenna", true, false), 0.018, 0.018, ah, [px, r_base, pz], 5);
-                    let arot = brng.next_f32() * std::f32::consts::PI;
-                    for (bi, &bh) in [0.55f32, 0.75, 0.92].iter().enumerate() {
-                        push_box_sized(add_to_role(&mut map, "antenna", true, false), [0.62 - bi as f32 * 0.12, 0.016, 0.016], [px, r_base + ah * bh, pz], 0.0, arot);
-                    }
-                } else if roll < 0.80 {
-                    push_box_sized(add_to_role(&mut map, "ac", true, false), [0.62, 0.48, 0.48], [px, r_base, pz], 0.02, 0.0);
-                }
-                rz += 0.95;
-            }
-            rx += 0.95;
-        }
-    }
+    let windows = blocks::build(seed, &mut map, &mut glow_map, &mut drips);
 
     // Ground Floor Bar (`rc`)
     push_box_bounds(add_to_role(&mut map, "barFloor", true, true), BAR_X0, BAR_X1, 0.0, FLOOR_Y, BAR_BACK, BAR_GLASS, 0.005);
@@ -362,41 +190,42 @@ pub fn build_kowloon_stage(seed: &str, uvs: &SignUvRects) -> BuiltMachiStage {
         let mx = BAR_X0 + (BAR_DOOR[0] - BAR_X0) * (i as f32 / 3.0);
         push_box_bounds(bf, mx - 0.03, mx + 0.03, 0.36, 2.32, BAR_GLASS - 0.04, BAR_GLASS + 0.03, 0.01);
     }
-    push_box_bounds(glow_map.entry(("barBack", 0, true)).or_default(), BAR_X0 + 0.35, 1.15, 1.0, 2.55, BAR_BACK + 0.04, BAR_BACK + 0.06, 0.0);
+    push_box_bounds(glow_map.entry(("barBacklight", 0, true)).or_default(), BAR_X0 + 0.35, COUNTER[1] + 0.15, 1.0, 2.55, BAR_BACK + 0.04, BAR_BACK + 0.06, 0.0);
     for sy in [1.05f32, 1.55, 2.05] {
-        push_box_bounds(add_to_role(&mut map, "counterTop", true, true), BAR_X0 + 0.35, 1.15, sy - 0.03, sy, BAR_BACK + 0.06, BAR_BACK + 0.3, 0.005);
+        push_box_bounds(add_to_role(&mut map, "counterTop", true, true), BAR_X0 + 0.35, COUNTER[1] + 0.15, sy - 0.03, sy, BAR_BACK + 0.06, BAR_BACK + 0.3, 0.005);
     }
     // Bar Counter, Stools, Jukebox, Pendant Globes
-    push_box_bounds(add_to_role(&mut map, "counter", true, true), -2.05, 1.0, FLOOR_Y, 0.99, -1.5, -1.0, 0.02);
-    push_box_bounds(add_to_role(&mut map, "counterTop", true, true), -2.11, 1.06, 0.99, 1.04, -1.54, -0.9, 0.015);
-    push_box_bounds(glow_map.entry(("neonCyan", 0, true)).or_default(), -2.05, 1.0, 0.93, 0.96, -0.995, -0.97, 0.0);
-    push_box_bounds(add_to_role(&mut map, "chrome", true, true), -2.0, 0.95, 0.22, 0.25, -0.92, -0.89, 0.01);
+    let [cx0, cx1, cz0, cz1, ch] = COUNTER;
+    push_box_bounds(add_to_role(&mut map, "counter", true, true), cx0, cx1, FLOOR_Y, ch - 0.05, cz0, cz1, 0.02);
+    push_box_bounds(add_to_role(&mut map, "counterTop", true, true), cx0 - 0.06, cx1 + 0.06, ch - 0.05, ch, cz0 - 0.04, cz1 + 0.1, 0.015);
+    push_box_bounds(glow_map.entry(("barStrip", 0, true)).or_default(), cx0, cx1, ch - 0.11, ch - 0.08, cz1 + 0.005, cz1 + 0.03, 0.);
+    push_box_bounds(add_to_role(&mut map, "chrome", true, true), cx0 + 0.05, cx1 - 0.05, 0.22, 0.25, cz1 + 0.08, cz1 + 0.11, 0.01);
     for si in 0..5 {
-        let sx = -1.75 + 2.45 * (si as f32 / 4.0);
-        let sz = -0.58;
+        let sx = cx0 + 0.3 + (cx1 - cx0 - 0.6) * (si as f32 / 4.);
+        let sz = cz1 + 0.42;
         push_cylinder_at(add_to_role(&mut map, "chrome", true, true), 0.15, 0.15, 0.03, [sx, FLOOR_Y, sz], 12);
         push_cylinder_at(add_to_role(&mut map, "chrome", true, true), 0.025, 0.025, 0.7, [sx, FLOOR_Y, sz], 6);
         push_cylinder_at(add_to_role(&mut map, "stool", true, true), 0.17, 0.17, 0.08, [sx, 0.74, sz], 14);
     }
     for pt in [0.25f32, 0.5, 0.75] {
-        let px = -2.05 + 3.05 * pt;
-        let pz = -1.0;
+        let px = cx0 + (cx1 - cx0) * pt;
+        let pz = (cz0 + cz1) * 0.5 + 0.25;
         push_cylinder_at(add_to_role(&mut map, "wire", false, false), 0.008, 0.008, BAR_CEIL - 2.25, [px, 2.25, pz], 4);
-        push_sphere_arc(glow_map.entry(("interiorLight", 0, true)).or_default(), 0.09, 10, 8, 0.0, std::f32::consts::TAU, 0.0, std::f32::consts::PI, Mat4::from_translation(Vec3::new(px, 2.2, pz)));
+        push_sphere_arc(glow_map.entry(("pendant", 0, true)).or_default(), 0.09, 10, 8, 0.0, std::f32::consts::TAU, 0.0, std::f32::consts::PI, Mat4::from_translation(Vec3::new(px, 2.2, pz)));
     }
-    let jx = (1.0 + BAR_X1) * 0.5 + 0.15;
+    let jx = (cx1 + BAR_X1) * 0.5 + 0.15;
     let jz = BAR_BACK + 0.32;
     push_box_bounds(add_to_role(&mut map, "jukebox", true, true), jx - 0.32, jx + 0.32, FLOOR_Y, 1.05, jz - 0.22, jz + 0.22, 0.04);
     push_box_bounds(add_to_role(&mut map, "windowDark", true, true), jx - 0.22, jx + 0.22, 0.55, 0.95, jz + 0.2, jz + 0.235, 0.01);
     let jb_arch = Mat4::from_translation(Vec3::new(jx, 1.05, jz)) * Mat4::from_rotation_x(std::f32::consts::FRAC_PI_2);
-    push_cylinder(glow_map.entry(("neonAmber", 0, true)).or_default(), 0.32, 0.32, 0.44, 14, false, -std::f32::consts::FRAC_PI_2, std::f32::consts::PI, jb_arch);
+    push_cylinder(glow_map.entry(("barJukebox", 0, true)).or_default(), 0.32, 0.32, 0.44, 14, false, -std::f32::consts::FRAC_PI_2, std::f32::consts::PI, jb_arch);
 
     // Sign Boxes + Screen Frame (`rc`)
     let sb = add_to_role(&mut map, "signBox", true, true);
     push_box_bounds(sb, BARSIGN_POS[0] - BARSIGN_W * 0.5 - 0.08, BARSIGN_POS[0] + BARSIGN_W * 0.5 + 0.08, BARSIGN_POS[1] - BARSIGN_H * 0.5 - 0.06, BARSIGN_POS[1] + BARSIGN_H * 0.5 + 0.06, BAR_FRONT, BARSIGN_POS[2] - 0.005, 0.02);
     push_box_bounds(sb, TICKER_POS[0] - TICKER_W * 0.5 - 0.05, TICKER_POS[0] + TICKER_W * 0.5 + 0.05, TICKER_POS[1] - TICKER_H * 0.5 - 0.04, TICKER_POS[1] + TICKER_H * 0.5 + 0.04, BAR_FRONT, TICKER_POS[2] - 0.005, 0.01);
     push_box_bounds(add_to_role(&mut map, "screenFrame", true, true), SCREEN_POS[0] - SCREEN_W * 0.5 - 0.1, SCREEN_POS[0] + SCREEN_W * 0.5 + 0.1, SCREEN_POS[1] - SCREEN_H * 0.5 - 0.08, SCREEN_POS[1] + SCREEN_H * 0.5 + 0.08, BAR_FRONT, SCREEN_POS[2] - 0.005, 0.03);
-    add_plane_face(glow_map.entry(("barLight", 0, true)).or_default(), Vec3::new((BAR_X0 + BAR_DOOR[1]) * 0.5, 1.3, BAR_GLASS - 0.15), 0.0, BAR_DOOR[1] - BAR_X0 - 0.2, 1.8);
+    add_plane_face(glow_map.entry(("barWindow", 0, true)).or_default(), Vec3::new((BAR_X0 + BAR_DOOR[1]) * 0.5, 1.3, BAR_GLASS - 0.15), 0.0, BAR_DOOR[1] - BAR_X0 - 0.2, 1.8);
 
     // Main Lyric Screen + Ticker + Bar Sign + Hologram (`Jc`)
     textured_faces.push(TexturedFace {
@@ -426,22 +255,22 @@ pub fn build_kowloon_stage(seed: &str, uvs: &SignUvRects) -> BuiltMachiStage {
         reflect: true,
     });
     textured_faces.push(TexturedFace {
-        kind: TexturedKind::SignAtlas,
+        kind: TexturedKind::KowloonSign(uvs.kowloon[0].group),
         pos: Vec3::from(BARSIGN_POS),
         rot_y: 0.0,
         lean_x: 0.0,
         width: BARSIGN_W,
         height: BARSIGN_H,
-        uv_rect: uvs.kowloon_bar,
+        uv_rect: uvs.kowloon[0].uv,
         role: "barSign",
-        beat_group: 0,
-        level: 1.15,
+        beat_group: uvs.kowloon[0].beat,
+        level: 1.0,
         reflect: true,
     });
 
     // Hologram projector base + hologram panel & beam (`Dc`)
     push_box_sized(add_to_role(&mut map, "holoBase", true, false), [0.46, 0.24, 0.46], [HOLO_POS[0], 0.0, HOLO_POS[2]], 0.04, 0.0);
-    push_cylinder_at(glow_map.entry(("holo", 0, false)).or_default(), 0.13, 0.13, 0.03, [HOLO_POS[0], 0.24, HOLO_POS[2]], 14);
+    push_cylinder_at(glow_map.entry(("holoLens", 0, false)).or_default(), 0.13, 0.13, 0.03, [HOLO_POS[0], 0.24, HOLO_POS[2]], 14);
     textured_faces.push(TexturedFace {
         kind: TexturedKind::HologramPanel,
         pos: Vec3::from(HOLO_POS),
@@ -479,7 +308,7 @@ pub fn build_kowloon_stage(seed: &str, uvs: &SignUvRects) -> BuiltMachiStage {
         sy += 0.16;
     }
     // B0b cafe
-    push_box_bounds(glow_map.entry(("cafeLight", 0, true)).or_default(), -1.5, -0.42, 0.4, 2.4, -2.05, -2.03, 0.0);
+    push_box_bounds(glow_map.entry(("cafe", 0, true)).or_default(), -1.5, -0.42, 0.4, 2.4, -2.05, -2.03, 0.0);
     let wf = add_to_role(&mut map, "windowFrame", true, true);
     push_box_bounds(wf, -1.56, -0.36, 0.0, 0.4, -2.05, -1.97, 0.01);
     push_box_bounds(wf, -1.56, -0.36, 2.4, 2.55, -2.05, -1.97, 0.01);
@@ -488,12 +317,12 @@ pub fn build_kowloon_stage(seed: &str, uvs: &SignUvRects) -> BuiltMachiStage {
     }
     // L1, L2, L3, L4, L5, B2 storefronts
     let wd = add_to_role(&mut map, "windowDark", true, false);
-    push_box_bounds(wd, -3.2, -3.17, 0.0, 2.3, -1.55, -0.85, 0.0);
-    push_box_bounds(glow_map.entry(("pharmacy", 0, true)).or_default(), -3.15, -3.13, 0.45, 2.3, 0.0, 1.15, 0.0);
-    push_box_bounds(glow_map.entry(("interiorLight", 0, true)).or_default(), -3.25, -3.23, 0.02, 0.95, 1.45, 2.75, 0.0);
-    push_box_bounds(glow_map.entry(("shopGlow", 0, true)).or_default(), -3.2, -3.18, 0.45, 2.3, 3.9, 4.4, 0.0);
-    push_box_bounds(wd, 5.3, 5.95, 0.0, 2.4, -2.1, -2.07, 0.0);
-    push_box_bounds(glow_map.entry(("tube", 0, true)).or_default(), 5.35, 5.9, 2.55, 2.59, -2.1, -2.04, 0.01);
+    push_box_bounds(wd, BLOCKS[1].x1, BLOCKS[1].x1 + 0.03, 0.0, 2.3, -1.55, -0.85, 0.0);
+    push_box_bounds(glow_map.entry(("pharmacy", 0, true)).or_default(), BLOCKS[2].x1, BLOCKS[2].x1 + 0.02, 0.45, 2.3, 0.0, 1.15, 0.0);
+    push_box_bounds(glow_map.entry(("shopWarm", 0, true)).or_default(), BLOCKS[3].x1, BLOCKS[3].x1 + 0.02, 0.02, 0.95, 1.45, 2.75, 0.0);
+    push_box_bounds(glow_map.entry(("shopGlow", 0, true)).or_default(), BLOCKS[4].x1, BLOCKS[4].x1 + 0.02, 0.45, 2.3, 3.9, 4.4, 0.0);
+    push_box_bounds(wd, 5.3, 5.95, 0.0, 2.4, BLOCKS[9].z1, BLOCKS[9].z1 + 0.03, 0.0);
+    push_box_bounds(glow_map.entry(("tube", 0, true)).or_default(), 5.35, 5.9, 2.55, 2.59, BLOCKS[9].z1, BLOCKS[9].z1 + 0.06, 0.01);
 
     // Hanging Neon Signs (`el`) + Roof Billboard (`tl`)
     for (si, hs) in HANG_SIGNS.iter().enumerate() {
@@ -515,40 +344,40 @@ pub fn build_kowloon_stage(seed: &str, uvs: &SignUvRects) -> BuiltMachiStage {
         } else {
             (Vec3::new(hs.at + 0.084, (hs.y0 + hs.y1) * 0.5, (hs.wall + hs.tip) * 0.5), std::f32::consts::FRAC_PI_2)
         };
-        let b_idx = if hs.role == 1 { 0 } else { 2 + (si % 8) };
+        push_segment_tube(add_to_role(&mut map, "antenna", false, false), rod_pt(0.0, hs.y1 + 0.02), rod_pt(0.06, hs.y1 + 0.02), 0.03, 5);
         textured_faces.push(TexturedFace {
-            kind: TexturedKind::SignAtlas,
+            kind: TexturedKind::KowloonSign(uvs.kowloon[1 + si].group),
             pos,
             rot_y,
             lean_x: 0.0,
             width: span - 0.08,
             height: hs.y1 - hs.y0 - 0.08,
-            uv_rect: uvs.kowloon_boards[b_idx],
+            uv_rect: uvs.kowloon[1 + si].uv,
             role: "neonBoard",
-            beat_group: (si + 1) % 3,
-            level: 1.25,
+            beat_group: uvs.kowloon[1 + si].beat,
+            level: 1.0,
             reflect: true,
         });
     }
 
     // Roof Billboard (`Ys`: x0=-0.05..2.45, y=6.6..7.5, z=-2.15)
-    let (rbx0, rbx1, rbz, rby0, rby1) = (-0.05f32, 2.45f32, -2.15f32, 6.6f32, 7.5f32);
+    let [rbx0, rbx1, rbz, rby0, rby1] = BILLBOARD;
     push_box_bounds(add_to_role(&mut map, "signBox", true, true), rbx0, rbx1, rby0, rby1, rbz - 0.1, rbz, 0.02);
     for lx in [rbx0 + 0.25, rbx1 - 0.25] {
         push_box_bounds(add_to_role(&mut map, "antenna", true, false), lx - 0.04, lx + 0.04, 6.53, rby0 + 0.2, rbz - 0.14, rbz - 0.1, 0.0);
         push_segment_tube(add_to_role(&mut map, "antenna", false, false), Vec3::new(lx, 6.53, rbz - 0.7), Vec3::new(lx, rby0 + 0.1, rbz - 0.12), 0.02, 5);
     }
     textured_faces.push(TexturedFace {
-        kind: TexturedKind::SignAtlas,
+        kind: TexturedKind::KowloonSign(uvs.kowloon[9].group),
         pos: Vec3::new((rbx0 + rbx1) * 0.5, (rby0 + rby1) * 0.5, rbz + 0.004),
         rot_y: 0.0,
         lean_x: 0.0,
         width: rbx1 - rbx0 - 0.06,
         height: rby1 - rby0 - 0.06,
-        uv_rect: uvs.kowloon_boards[1],
+        uv_rect: uvs.kowloon[9].uv,
         role: "billboard",
-        beat_group: 1,
-        level: 1.3,
+        beat_group: uvs.kowloon[9].beat,
+        level: 1.0,
         reflect: true,
     });
 
@@ -562,15 +391,15 @@ pub fn build_kowloon_stage(seed: &str, uvs: &SignUvRects) -> BuiltMachiStage {
     push_box_bounds(add_to_role(&mut map, "chrome", true, false), sx0 - 0.04, sx1 + 0.04, sc, sc + 0.04, sz0 - 0.04, sz1 + 0.08, 0.01);
     push_box_bounds(add_to_role(&mut map, "signBox", true, true), sx0 + 0.2, sx1 - 0.2, scan + 0.12, scan + 0.52, sz0 - 0.1, sz0 - 0.02, 0.015);
     textured_faces.push(TexturedFace {
-        kind: TexturedKind::SignAtlas,
+        kind: TexturedKind::KowloonSign(uvs.kowloon[10].group),
         pos: Vec3::new((sx0 + sx1) * 0.5, scan + 0.32, sz0 - 0.016),
         rot_y: 0.0,
         lean_x: 0.0,
         width: sx1 - sx0 - 0.46,
         height: 0.34,
-        uv_rect: uvs.kowloon_boards[2],
+        uv_rect: uvs.kowloon[10].uv,
         role: "stall",
-        beat_group: 2,
+        beat_group: uvs.kowloon[10].beat,
         level: 1.0,
         reflect: true,
     });
@@ -588,7 +417,7 @@ pub fn build_kowloon_stage(seed: &str, uvs: &SignUvRects) -> BuiltMachiStage {
         push_cylinder_at(add_to_role(&mut map, "chrome", true, false), 0.025, 0.025, pole_y, [px, 0.0, pole_z], 6);
     }
     let stall_bulb = Vec3::new((sx0 + sx1) * 0.5 + 0.2, pole_y - 0.35, (sz1 + pole_z) * 0.5);
-    push_sphere_arc(glow_map.entry(("interiorLight", 0, false)).or_default(), 0.07, 10, 8, 0.0, std::f32::consts::TAU, 0.0, std::f32::consts::PI, Mat4::from_translation(stall_bulb));
+    push_sphere_arc(glow_map.entry(("stallBulb", 0, false)).or_default(), 0.07, 10, 8, 0.0, std::f32::consts::TAU, 0.0, std::f32::consts::PI, Mat4::from_translation(stall_bulb));
     let wok = Vec3::new(sx0 + 0.5, sc + 0.45, (sz0 + sz1) * 0.5 + 0.1);
     push_cylinder_at(add_to_role(&mut map, "darkMetal", true, false), 0.2, 0.2, 0.08, [wok.x, sc + 0.04, wok.z], 12);
     push_sphere_arc(add_to_role(&mut map, "darkMetal", true, false), 0.24, 12, 6, 0.0, std::f32::consts::TAU, std::f32::consts::PI * 0.62, std::f32::consts::PI * 0.38, Mat4::from_translation(Vec3::new(wok.x, sc + 0.36, wok.z)));
@@ -620,29 +449,36 @@ pub fn build_kowloon_stage(seed: &str, uvs: &SignUvRects) -> BuiltMachiStage {
     let lamp_head = Vec3::new(px - 0.05, plampy + 0.08, pz + parm);
     push_segment_tube(add_to_role(&mut map, "antenna", true, false), Vec3::new(px, plampy - 0.15, pz + 0.1), Vec3::new(lamp_head.x, lamp_head.y + 0.12, lamp_head.z - 0.2), 0.03, 6);
     push_box_bounds(add_to_role(&mut map, "darkMetal", true, false), lamp_head.x - 0.13, lamp_head.x + 0.13, lamp_head.y + 0.04, lamp_head.y + 0.14, lamp_head.z - 0.26, lamp_head.z + 0.26, 0.03);
-    push_box_bounds(glow_map.entry(("lampCool", 0, false)).or_default(), lamp_head.x - 0.09, lamp_head.x + 0.09, lamp_head.y + 0.02, lamp_head.y + 0.04, lamp_head.z - 0.2, lamp_head.z + 0.2, 0.0);
+    push_box_bounds(glow_map.entry(("lampHead", 0, false)).or_default(), lamp_head.x - 0.09, lamp_head.x + 0.09, lamp_head.y + 0.02, lamp_head.y + 0.04, lamp_head.z - 0.2, lamp_head.z + 0.2, 0.0);
 
+    let mut street = SeedRng::from_str(&format!("kowloon:street:{seed}"));
     let wire_r = add_to_role(&mut map, "wire", false, false);
     for (ai, &anc) in anchors.iter().enumerate() {
-        let dst = if ai < 4 {
-            Vec3::new(3.4 + ai as f32 * 0.4, 6.7, -2.35)
+        let [l1, b1, b2] = [BLOCKS[1], BLOCKS[8], BLOCKS[9]];
+        let i = ai as f32;
+        let dst = if ai < 2 {
+            Vec3::new(3.4 + i * 0.5, b1.h + 0.2, b1.z1 - 0.3 - i * 0.4)
+        } else if ai < 4 {
+            Vec3::new(b2.x0 + 0.4 + i * 0.2, b2.h + 0.15, b2.z1 - 0.2)
         } else {
-            Vec3::new(-3.2, 5.2 - (ai - 4) as f32 * 0.12, -1.4 + (ai - 4) as f32 * 0.25)
+            Vec3::new(l1.x1, l1.h - 0.25 - (i - 4.) * 0.12, l1.z0 + 0.4 + (i - 4.) * 0.25)
         };
-        push_catenary_wire(wire_r, anc, dst, 0.22 + rng.next_f32() * 0.2, 0.013);
+        let sag = if ai < 4 { street.range(0.15, 0.30) } else { street.range(0.3, 0.5) };
+        push_catenary_wire(wire_r, anc, dst, sag, 0.013);
     }
     for _ in 0..11 {
-        let rz = -1.6 + rng.next_f32() * 4.4;
-        let p0 = Vec3::new(-3.2, 3.3 + rng.next_f32() * 2.8, rz);
-        let rx = -2.9 + rng.next_f32() * 2.5;
-        let p1 = Vec3::new(rx, 3.3 + rng.next_f32() * 2.7, if rx < -1.6 { -1.8 } else { -2.05 });
-        push_catenary_wire(wire_r, p0, p1, 0.12 + rng.next_f32() * 0.35, 0.011);
+        let rz = street.range(-1.6, 2.8);
+        let face = BLOCKS.iter().find(|b| b.name.starts_with('L') && (b.z0..b.z1).contains(&rz));
+        let p0 = Vec3::new(face.map_or(-3.4, |b| b.x1), street.range(3.3, 6.1), rz);
+        let rx = street.range(-2.9, -0.4);
+        let p1 = Vec3::new(rx, street.range(3.3, 6.), if rx < -1.6 { -1.8 } else { -2.05 });
+        push_catenary_wire(wire_r, p0, p1, street.range(0.12, 0.47), 0.011);
     }
 
     // Street Props: Vending Machine, Crates, Scooters, Cart (`al`, `ol`)
     let (vx, vz) = (4.95f32, -1.95f32);
     push_box_bounds(add_to_role(&mut map, "vendingBody", true, false), vx - 0.34, vx + 0.34, 0.0, 1.8, vz - 0.32, vz + 0.28, 0.03);
-    push_box_bounds(glow_map.entry(("vendingLight", 0, false)).or_default(), vx - 0.27, vx + 0.27, 0.75, 1.65, vz + 0.28, vz + 0.3, 0.0);
+    push_box_bounds(glow_map.entry(("vending", 0, false)).or_default(), vx - 0.27, vx + 0.27, 0.75, 1.65, vz + 0.28, vz + 0.3, 0.0);
     push_box_bounds(add_to_role(&mut map, "windowDark", true, false), vx - 0.24, vx + 0.24, 0.18, 0.4, vz + 0.28, vz + 0.31, 0.01);
     for (cx, cz, cy) in [(-3.45f32, 5.75f32, 0.0f32), (-3.45, 5.75, 0.36), (-3.0, 5.6, 0.0)] {
         push_box_sized(add_to_role(&mut map, "crate", true, false), [0.5, 0.36, 0.42], [cx, cy, cz], 0.02, 0.0);
@@ -655,7 +491,7 @@ pub fn build_kowloon_stage(seed: &str, uvs: &SignUvRects) -> BuiltMachiStage {
     }
     // Scooters
     for (sx, sz, srole) in [(-2.75f32, 4.75f32, "scooterA"), (-2.75, 5.35, "scooterB")] {
-        let sm = Mat4::from_translation(Vec3::new(sx, GROUND_Y, sz)) * Mat4::from_rotation_y(std::f32::consts::FRAC_PI_2 + (rng.next_f32() - 0.5) * 0.3);
+        let sm = Mat4::from_translation(Vec3::new(sx, GROUND_Y, sz)) * Mat4::from_rotation_y(std::f32::consts::FRAC_PI_2 + (street.next_f32() - 0.5) * 0.3);
         let mut sb = GeometryBuilder::new();
         push_box_bounds(&mut sb, -0.42, 0.05, 0.22, 0.55, -0.16, 0.16, 0.05);
         push_box_bounds(&mut sb, 0.05, 0.42, 0.18, 0.26, -0.13, 0.13, 0.02);
@@ -681,6 +517,8 @@ pub fn build_kowloon_stage(seed: &str, uvs: &SignUvRects) -> BuiltMachiStage {
         bx += 0.6;
     }
 
+    let wind_yaw = rng.range(-0.6, 0.6);
+    let wind_slant = rng.range(0.06, 0.18);
     for ((role, cast_shadow, reflect), geom) in map {
         if !geom.vertices.is_empty() {
             toon_batches.push(ToonBatch { role, geom, cast_shadow, reflect });
@@ -703,10 +541,14 @@ pub fn build_kowloon_stage(seed: &str, uvs: &SignUvRects) -> BuiltMachiStage {
         push_rounded_box(&mut g, 1.0, 1.0, 1.0, 0.0, 1, Mat4::IDENTITY);
         g
     };
+    let mut bottle = GeometryBuilder::new();
+    push_cylinder(&mut bottle, 0.032, 0.04, 1., 8, false, 0., std::f32::consts::TAU,
+        Mat4::from_translation(Vec3::Y * 0.5));
     let instanced_batches = vec![
-        InstancedBatch { geom: unit_plane.clone(), instances: lit_win_insts, gloss: [0.45, 0.8], cast_shadow: false, unlit_glow: true, reflect: true },
-        InstancedBatch { geom: unit_plane, instances: dark_win_insts, gloss: [0.45, 0.8], cast_shadow: false, unlit_glow: false, reflect: false },
-        InstancedBatch { geom: unit_box, instances: laundry_insts, gloss: [0.0, 0.16], cast_shadow: true, unlit_glow: false, reflect: false },
+        InstancedBatch { geom: unit_plane.clone(), instances: windows.lit, gloss: [0.45, 0.8], cast_shadow: false, unlit_glow: true, reflect: true },
+        InstancedBatch { geom: unit_plane, instances: windows.dark, gloss: [0.45, 0.8], cast_shadow: false, unlit_glow: false, reflect: false },
+        InstancedBatch { geom: unit_box, instances: windows.laundry, gloss: [0.0, 0.16], cast_shadow: true, unlit_glow: false, reflect: false },
+        InstancedBatch { geom: bottle, instances: bar_bottles(seed), gloss: [0.0, 0.16], cast_shadow: false, unlit_glow: false, reflect: false },
     ];
 
     let lights = vec![
@@ -750,7 +592,7 @@ pub fn build_kowloon_stage(seed: &str, uvs: &SignUvRects) -> BuiltMachiStage {
             }
         }
     }
-    for b in &all_blocks {
+    for b in &BLOCKS {
         framing_points.push(Vec3::new(b.x0, b.h + 0.3, b.z0));
         framing_points.push(Vec3::new(b.x1, b.h + 0.3, b.z0));
         framing_points.push(Vec3::new(b.x0, b.h + 0.3, b.z1));
@@ -778,10 +620,10 @@ pub fn build_kowloon_stage(seed: &str, uvs: &SignUvRects) -> BuiltMachiStage {
         light_cones,
         steam_sources,
         roofs: vec![
-            RoofBox { x0: -5.8, z0: -5.8, x1: -3.25, z1: 1.3, y: 5.5 },
-            RoofBox { x0: -5.7, z0: 1.3, x1: -3.75, z1: 5.8, y: 4.8 },
-            RoofBox { x0: -3.0, z0: -5.8, x1: -0.3, z1: -2.05, y: 5.8 },
-            RoofBox { x0: -0.25, z0: -5.8, x1: 4.2, z1: -2.05, y: 6.5 },
+            RoofBox { x0: -6., z0: -6., x1: -3.6, z1: 1.3, y: 6.6 },
+            RoofBox { x0: -6., z0: 1.3, x1: -3.75, z1: 6., y: 4. },
+            RoofBox { x0: -3., z0: -6., x1: -0.3, z1: -2.05, y: 6.4 },
+            RoofBox { x0: -0.3, z0: -6., x1: 4.5, z1: BAR_FRONT, y: 6.2 },
         ],
         drips,
         glints: [
@@ -809,4 +651,15 @@ pub fn build_kowloon_stage(seed: &str, uvs: &SignUvRects) -> BuiltMachiStage {
         has_traffic: false,
         hazard_active_in_seed: false,
     }
+}
+
+
+#[test]
+fn kowloon_scene_instances_follow_the_reference_stream() {
+    // Reference Three.js instance counts. A missed occupancy check changes
+    // the random stream of every following floor and roof.
+    let seed = "蓝色车站::夜航";
+    let props = blocks::build(seed, &mut BTreeMap::new(), &mut BTreeMap::new(), &mut Vec::new());
+    assert_eq!([props.lit.len(), props.dark.len(), props.laundry.len(), bar_bottles(seed).len()],
+        [65, 60, 30, 60]);
 }

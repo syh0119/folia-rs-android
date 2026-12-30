@@ -15,6 +15,11 @@ use super::geom::TriVertex;
 use super::textures::{SPRITE_ATLAS_H as ATLAS_H, SPRITE_ATLAS_W as ATLAS_W, generate_sprite_atlas};
 use super::typography::HanabiGlyphInstance;
 
+const GLYPH_ATTRIBUTES: [wgpu::VertexAttribute; 8] = wgpu::vertex_attr_array![
+    0 => Float32x2, 1 => Float32x2, 2 => Float32x4, 3 => Float32x4,
+    4 => Float32x4, 5 => Float32x2, 6 => Float32x2, 7 => Float32,
+];
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
 pub struct ViewUniforms {
@@ -156,7 +161,9 @@ pub struct HanabiLayerDraws {
     pub has_fireworks: bool,
     pub fw_normal_sprites: Range<u32>,
     pub fw_add_sprites: Range<u32>,
+    pub ambient_sprites: Range<u32>,
     pub back_sprites: Range<u32>,
+    pub back_glyphs: Range<u32>,
     pub back_tris: Range<u32>,
     pub text_tris: Range<u32>,
     pub text_glyphs: Range<u32>,
@@ -166,7 +173,7 @@ pub struct HanabiLayerDraws {
 }
 
 pub struct HanabiDrawPlan {
-    pub clear_sky_color: [f64; 4],
+    pub background: wgpu::Color,
     pub draw_sky: bool,
     pub sky: SkyUniforms,
     pub fw_bloom_strength: f32,
@@ -233,7 +240,10 @@ pub struct HanabiGpu {
 }
 
 const MAX_VIEW_SLOTS: usize = 12;
-const MAX_BLOOM_SLOTS: usize = 32;
+// A transition can have two paragraphs plus credits. Each can use
+// five downs, four ups, combine, blit and a layer copy. The last
+// ten slots are for screen bloom. Do not alias queued uniforms.
+const MAX_BLOOM_SLOTS: usize = 3 * 12 + 10;
 
 impl HanabiGpu {
     pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, swap_format: wgpu::TextureFormat) -> Self {
@@ -324,7 +334,11 @@ impl HanabiGpu {
             label: Some("hanabi_tex_bgl"),
             entries: &[
                 ubuf_entry(0, wgpu::ShaderStages::VERTEX),
-                tex_entry(1),
+                // The glyph vertex stage expands UVs by the stroke radius in atlas texels.
+                wgpu::BindGroupLayoutEntry {
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    ..tex_entry(1)
+                },
                 samp_entry(2),
             ],
         });
@@ -363,7 +377,7 @@ impl HanabiGpu {
             push_constant_ranges: &[],
         });
 
-        let sky_pipe = Self::mk_full_pipe(device, &shader, &sky_pl, "fs_sky", wgpu::TextureFormat::Rgba8Unorm, Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING));
+        let sky_pipe = Self::mk_full_pipe(device, &shader, &sky_pl, "fs_sky", swap_format, Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING));
 
         let tri_attrs = [
             wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x2, offset: 0, shader_location: 0 },
@@ -406,19 +420,10 @@ impl HanabiGpu {
         let sprite_premul_pipe = Self::mk_geom_pipe(device, &shader, &tex_pl, "vs_sprite", "fs_sprite", &sprite_buf_layout, wgpu::TextureFormat::Rgba8Unorm, wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING);
         let sprite_add_pipe = Self::mk_geom_pipe(device, &shader, &tex_pl, "vs_sprite", "fs_sprite", &sprite_buf_layout, wgpu::TextureFormat::Rgba8Unorm, additive_blend);
 
-        let glyph_attrs = [
-            wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x2, offset: 0, shader_location: 0 },
-            wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x2, offset: 8, shader_location: 1 },
-            wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x4, offset: 16, shader_location: 2 },
-            wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x4, offset: 32, shader_location: 3 },
-            wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x4, offset: 48, shader_location: 4 },
-            wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x2, offset: 64, shader_location: 5 },
-            wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x2, offset: 72, shader_location: 6 },
-        ];
         let glyph_buf_layout = [wgpu::VertexBufferLayout {
             array_stride: std::mem::size_of::<HanabiGlyphInstance>() as u64,
             step_mode: wgpu::VertexStepMode::Instance,
-            attributes: &glyph_attrs,
+            attributes: &GLYPH_ATTRIBUTES,
         }];
         let glyph_pipe = Self::mk_geom_pipe(device, &shader, &tex_pl, "vs_glyph", "fs_glyph", &glyph_buf_layout, wgpu::TextureFormat::Rgba8Unorm, wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING);
         let glyph_swap_pipe = Self::mk_geom_pipe(device, &shader, &tex_pl, "vs_glyph", "fs_glyph", &glyph_buf_layout, swap_format, wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING);
@@ -630,6 +635,15 @@ impl HanabiGpu {
             return;
         }
         self.swap_format = swap_format;
+        let sky_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("hanabi_sky_pl_re"),
+            bind_group_layouts: &[&self.sky_bgl],
+            push_constant_ranges: &[],
+        });
+        self.sky_pipe = Self::mk_full_pipe(
+            device, &self.shader, &sky_pl, "fs_sky",
+            swap_format, Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+        );
         let view_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("hanabi_view_pl_re"),
             bind_group_layouts: &[&self.view_only_bgl],
@@ -658,21 +672,12 @@ impl HanabiGpu {
             }],
             swap_format, wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING,
         );
-        let glyph_attrs = [
-            wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x2, offset: 0, shader_location: 0 },
-            wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x2, offset: 8, shader_location: 1 },
-            wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x4, offset: 16, shader_location: 2 },
-            wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x4, offset: 32, shader_location: 3 },
-            wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x4, offset: 48, shader_location: 4 },
-            wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x2, offset: 64, shader_location: 5 },
-            wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x2, offset: 72, shader_location: 6 },
-        ];
         self.glyph_swap_pipe = Self::mk_geom_pipe(
             device, &self.shader, &tex_pl, "vs_glyph", "fs_glyph",
             &[wgpu::VertexBufferLayout {
                 array_stride: std::mem::size_of::<HanabiGlyphInstance>() as u64,
                 step_mode: wgpu::VertexStepMode::Instance,
-                attributes: &glyph_attrs,
+                attributes: &GLYPH_ATTRIBUTES,
             }],
             swap_format, wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING,
         );
@@ -786,7 +791,7 @@ impl HanabiGpu {
                            add: &wgpu::TextureView,
                            u: BloomUniforms|
          -> usize {
-            let idx = (*cursor).min(slots.len() - 1);
+            let idx = *cursor;
             *cursor += 1;
             let (ubuf, bg) = &mut slots[idx];
             queue.write_buffer(ubuf, 0, bytemuck::bytes_of(&u));
@@ -890,25 +895,16 @@ impl HanabiGpu {
             Some((up_idx, top.width, top.height))
         };
 
-        // Pass 0: Clear `scene_view` (sky color or transparent if custom bg) + optional sky gradient
-        {
-            let clear = if has_custom_bg {
-                wgpu::Color::TRANSPARENT
-            } else {
-                wgpu::Color {
-                    r: plan.clear_sky_color[0],
-                    g: plan.clear_sky_color[1],
-                    b: plan.clear_sky_color[2],
-                    a: plan.clear_sky_color[3],
-                }
-            };
-            let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("hanabi_scene_sky"),
+        // Pixi applies screen bloom only to the transparent scene layer.
+        // Sky, credits and the overlay are separate siblings on the stage.
+        let clear_layer = |encoder: &mut wgpu::CommandEncoder, view: &wgpu::TextureView| {
+            let _ = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("hanabi_layer_clear"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &targets.scene_view,
+                    view,
                     resolve_target: None,
                     ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(clear),
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
                         store: wgpu::StoreOp::Store,
                     },
                 })],
@@ -916,12 +912,8 @@ impl HanabiGpu {
                 timestamp_writes: None,
                 occlusion_query_set: None,
             });
-            if plan.draw_sky {
-                rp.set_pipeline(&self.sky_pipe);
-                rp.set_bind_group(0, &self.sky_bg, &[]);
-                rp.draw(0..3, 0..1);
-            }
-        }
+        };
+        clear_layer(encoder, &targets.scene_view);
 
         // Helper for fireworks pass -> `fw_out_view`, then composite onto `dst_view`
         let render_fireworks_onto = |encoder: &mut wgpu::CommandEncoder,
@@ -1033,28 +1025,16 @@ impl HanabiGpu {
             let glyph_bg = mk_glyph_bg(slot_idx);
             let use_layer_tex = layer.pose_blur > 0.15 || layer.pose_alpha < 0.998;
             let draw_target = if use_layer_tex {
-                // Clear `layer_view`
-                let _ = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("hanabi_layer_clear"),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: &targets.layer_view,
-                        resolve_target: None,
-                        ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                            store: wgpu::StoreOp::Store,
-                        },
-                    })],
-                    depth_stencil_attachment: None,
-                    timestamp_writes: None,
-                    occlusion_query_set: None,
-                });
+                clear_layer(encoder, &targets.layer_view);
                 &targets.layer_view
             } else {
                 &targets.scene_view
             };
 
-            // Back sprites + back tris (back ambient + back collage + back ornaments)
-            if !layer.back_sprites.is_empty() || !layer.back_tris.is_empty() {
+            // Draw card patterns and their labels over the opaque card fill.
+            if !layer.ambient_sprites.is_empty() || !layer.back_tris.is_empty()
+                || !layer.back_sprites.is_empty() || !layer.back_glyphs.is_empty()
+            {
                 let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("hanabi_layer_back"),
                     color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -1066,17 +1046,29 @@ impl HanabiGpu {
                     timestamp_writes: None,
                     occlusion_query_set: None,
                 });
-                if !layer.back_sprites.is_empty() {
+                if !layer.ambient_sprites.is_empty() {
                     rp.set_pipeline(&self.sprite_premul_pipe);
                     rp.set_bind_group(0, &self.view_slots[slot_idx].sprite_bg, &[]);
                     rp.set_vertex_buffer(0, self.sprite_ibuf.slice(..));
-                    rp.draw(0..6, layer.back_sprites.clone());
+                    rp.draw(0..6, layer.ambient_sprites.clone());
                 }
                 if !layer.back_tris.is_empty() {
                     rp.set_pipeline(&self.tri_pipe);
                     rp.set_bind_group(0, &self.view_slots[slot_idx].view_only_bg, &[]);
                     rp.set_vertex_buffer(0, self.tri_vbuf.slice(..));
                     rp.draw(layer.back_tris.clone(), 0..1);
+                }
+                if !layer.back_sprites.is_empty() {
+                    rp.set_pipeline(&self.sprite_premul_pipe);
+                    rp.set_bind_group(0, &self.view_slots[slot_idx].sprite_bg, &[]);
+                    rp.set_vertex_buffer(0, self.sprite_ibuf.slice(..));
+                    rp.draw(0..6, layer.back_sprites.clone());
+                }
+                if !layer.back_glyphs.is_empty() {
+                    rp.set_pipeline(&self.glyph_pipe);
+                    rp.set_bind_group(0, &glyph_bg, &[]);
+                    rp.set_vertex_buffer(0, self.glyph_ibuf.slice(..));
+                    rp.draw(0..6, layer.back_glyphs.clone());
                 }
             }
 
@@ -1164,12 +1156,19 @@ impl HanabiGpu {
             }
         }
 
-        // Pass 2: Credits Poster (`er`) onto `scene_view`
-        if plan.credits_active {
+        // Pass 2: reuse the paragraph scratch texture for the credits.
+        // Their fireworks have their own glow but no scene-wide bloom.
+        let blit = BloomUniforms {
+            src_texel: [1.0 / w as f32, 1.0 / h as f32, 0.0, 0.0],
+            params: [0.0, 0.0, 1.0, 0.0],
+            tint: [1.0; 4],
+        };
+        let credits_slot = if plan.credits_active {
+            clear_layer(encoder, &targets.layer_view);
             let slot_idx = push_view(plan.credits_view);
             let glyph_bg = mk_glyph_bg(slot_idx);
             render_fireworks_onto(
-                encoder, &targets.scene_view, slot_idx,
+                encoder, &targets.layer_view, slot_idx,
                 &plan.credits_fw_normal, &plan.credits_fw_add,
                 plan.fw_bloom_strength,
                 bloom_slots, &mut next_bloom_slot,
@@ -1178,7 +1177,7 @@ impl HanabiGpu {
                 let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("hanabi_credits_draw"),
                     color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: &targets.scene_view,
+                        view: &targets.layer_view,
                         resolve_target: None,
                         ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
                     })],
@@ -1205,65 +1204,65 @@ impl HanabiGpu {
                     rp.draw(0..6, plan.credits_glyphs.clone());
                 }
             }
-        }
+            Some(alloc_bloom(
+                bloom_slots, &mut next_bloom_slot, &targets.layer_view, &targets.dummy_view, blit,
+            ))
+        } else {
+            None
+        };
 
-        // Pass 3: Screen Bloom + Blit `scene_view` -> `swap_view`
-        let swap_load = if has_custom_bg {
+        // Pass 3: apply bloom to the scene and composite in stage order.
+        let chain = if plan.screen_bloom_strength > 0.002 {
+            run_mip_chain(
+                encoder, &targets.scene_view, w, h, 0.5, 0.3, bloom_slots, &mut next_bloom_slot,
+            )
+        } else {
+            None
+        };
+        let (pipe, add, uniforms) = if let Some((top_idx, tw, th)) = chain {
+            let levels = if targets.up_mips.is_empty() { &targets.down_mips } else { &targets.up_mips };
+            let u = BloomUniforms {
+                src_texel: [1.0 / w as f32, 1.0 / h as f32, 1.0 / tw as f32, 1.0 / th as f32],
+                params: [plan.screen_bloom_strength, 0.0, 0.0, 0.0],
+                tint: [1.0, 0.95, 0.98, 1.0],
+            };
+            (&self.bloom_combine_swap_pipe, &levels[top_idx].view, u)
+        } else {
+            (&self.blur_blit_swap_pipe, &targets.dummy_view, blit)
+        };
+        let scene_slot = alloc_bloom(
+            bloom_slots, &mut next_bloom_slot, &targets.scene_view, add, uniforms,
+        );
+        let load = if has_custom_bg {
             wgpu::LoadOp::Load
         } else {
-            wgpu::LoadOp::Clear(wgpu::Color::BLACK)
+            wgpu::LoadOp::Clear(plan.background)
         };
-        if plan.screen_bloom_strength > 0.002 {
-            if let Some((top_idx, tw, th)) = run_mip_chain(
-                encoder, &targets.scene_view, w, h, 0.5, 0.3, bloom_slots, &mut next_bloom_slot,
-            ) {
-                let add_view = if targets.up_mips.is_empty() {
-                    &targets.down_mips[top_idx].view
-                } else {
-                    &targets.up_mips[top_idx].view
-                };
-                let u = BloomUniforms {
-                    src_texel: [1.0 / w as f32, 1.0 / h as f32, 1.0 / tw as f32, 1.0 / th as f32],
-                    params: [plan.screen_bloom_strength, 0.0, 0.0, 0.0],
-                    tint: [1.0, 0.95, 0.98, 1.0],
-                };
-                let b_idx = alloc_bloom(bloom_slots, &mut next_bloom_slot, &targets.scene_view, add_view, u);
-                let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("hanabi_screen_bloom_swap"),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: swap_view,
-                        resolve_target: None,
-                        ops: wgpu::Operations { load: swap_load, store: wgpu::StoreOp::Store },
-                    })],
-                    depth_stencil_attachment: None,
-                    timestamp_writes: None,
-                    occlusion_query_set: None,
-                });
-                rp.set_pipeline(&self.bloom_combine_swap_pipe);
-                rp.set_bind_group(0, &bloom_slots[b_idx].1, &[]);
-                rp.draw(0..3, 0..1);
-            }
-        } else {
-            let u = BloomUniforms {
-                src_texel: [1.0 / w as f32, 1.0 / h as f32, 0.0, 0.0],
-                params: [0.0, 0.0, 1.0, 0.0],
-                tint: [1.0; 4],
-            };
-            let b_idx = alloc_bloom(bloom_slots, &mut next_bloom_slot, &targets.scene_view, &targets.dummy_view, u);
+        {
             let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("hanabi_scene_to_swap"),
+                label: Some("hanabi_stage"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: swap_view,
                     resolve_target: None,
-                    ops: wgpu::Operations { load: swap_load, store: wgpu::StoreOp::Store },
+                    ops: wgpu::Operations { load, store: wgpu::StoreOp::Store },
                 })],
                 depth_stencil_attachment: None,
                 timestamp_writes: None,
                 occlusion_query_set: None,
             });
-            rp.set_pipeline(&self.blur_blit_swap_pipe);
-            rp.set_bind_group(0, &bloom_slots[b_idx].1, &[]);
+            if plan.draw_sky {
+                rp.set_pipeline(&self.sky_pipe);
+                rp.set_bind_group(0, &self.sky_bg, &[]);
+                rp.draw(0..3, 0..1);
+            }
+            rp.set_pipeline(pipe);
+            rp.set_bind_group(0, &bloom_slots[scene_slot].1, &[]);
             rp.draw(0..3, 0..1);
+            if let Some(slot) = credits_slot {
+                rp.set_pipeline(&self.blur_blit_swap_pipe);
+                rp.set_bind_group(0, &bloom_slots[slot].1, &[]);
+                rp.draw(0..3, 0..1);
+            }
         }
 
         // Pass 4: Overlay Frame (`Bi`) directly on `swap_view`

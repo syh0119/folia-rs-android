@@ -183,8 +183,8 @@ pub fn build_classic_frame(
     atlas.begin_classic_frame();
     if song.lines.is_empty() {
         return ClassicFrame {
-            bloom_threshold: 0.50,
-            bloom_knee: 0.30,
+            bloom_threshold: if options.daylight { 1.0 } else { 0.50 },
+            bloom_knee: if options.daylight { 0.0 } else { 0.30 },
             bloom_spread: 0.85,
             bloom_strength: 0.72,
             bloom_tint: accent,
@@ -460,8 +460,10 @@ pub fn build_classic_frame(
     }
 
     ClassicFrame {
-        bloom_threshold: 0.48,
-        bloom_knee: 0.30,
+        // A daylight background is already near white. Only HDR highlights
+        // may enter the tinted bloom pass, never the page underneath them.
+        bloom_threshold: if options.daylight { 1.0 } else { 0.48 },
+        bloom_knee: if options.daylight { 0.0 } else { 0.30 },
         bloom_spread: 0.86,
         bloom_strength: 0.72 + audio_power * 0.22,
         bloom_tint: accent,
@@ -526,6 +528,7 @@ mod tests {
         assert!(g.width > 0.0);
         let first = build_classic_frame(&song, 1.0, 0.0, options, 640., 360., &mut atlas, &mut quads);
         assert!(!quads.is_empty() && !quads.iter().any(|q| q.uv_rect == uv));
+        assert!(first.bloom_threshold - first.bloom_knee > 245.0 / 255.0);
         assert_eq!(first.bloom_tint, [234./255., 88./255., 12./255.]);
         quads.clear();
         build_classic_frame(&song, 2.7, 0.0, options, 640., 360., &mut atlas, &mut quads);

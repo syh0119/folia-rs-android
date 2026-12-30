@@ -3,7 +3,7 @@
 
 use folia_core::AnimationIntensity;
 
-use crate::lyrics::{LyricLine, ParagraphMood};
+use folia_core::Line;
 use crate::metaphor_upstream::hash::{clamp01, ease_out_cubic, lerp, SeedRng};
 
 const GAP_LEAD: f32 = 0.6; // Pe
@@ -14,11 +14,11 @@ const LOOP_DUR: f32 = 48.0; // Le
 const INTERLUDE_SEG_TARGET: f32 = 24.0; // Re
 const INTERLUDE_SPLIT_THR: f32 = 36.0; // ze
 const INFINITE_SPAN: f32 = 720.0; // Be
-const DEDUP_START_DELTA: f32 = 0.3; // He
+const DEDUP_START_DELTA: f64 = 0.3; // He
 
-const PULLBACK_STEPS: usize = 3; // mt
-const PUSHIN_STEPS: usize = 3; // ht
-const PUSHIN_STEP_SEC: f32 = 0.16; // gt
+pub(super) const PULLBACK_STEPS: usize = 3;
+pub(super) const PUSHIN_STEPS: usize = 3;
+pub(super) const PUSHIN_STEP_SEC: f32 = 0.16;
 const WIDE_SCALE: f32 = 1.1; // pt
 pub const FLOOD_LEAD_SEC: f32 = 0.7; // yt
 pub const FLOOD_TRAIL_SEC: f32 = 0.9; // bt
@@ -54,7 +54,7 @@ pub enum ShotKind {
     Pushin,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MetaphorShot {
     pub start: f32,
     pub end: f32,
@@ -122,6 +122,7 @@ pub struct GlyphCameraTarget {
     pub y: f32,
     pub size: f32,
     pub t0: f32,
+    pub word: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -217,6 +218,9 @@ fn pick_shot_params(kind: ShotKind, rng: &mut SeedRng) -> (f32, f32, f32) {
 
 struct ShotBuilder {
     rng: SeedRng,
+    compose_rng: SeedRng,
+    transition_rng: SeedRng,
+    split_rng: SeedRng,
     negative: bool,
     chorus: bool,
     inverted: usize,
@@ -235,7 +239,9 @@ impl ShotBuilder {
         } else {
             0.0
         };
-        let invert = self.inverted < 2 && self.rng.next_f32() < neg_prob;
+        // Roll even when two previous shots already force a non-inverted frame.
+        let roll = self.rng.next_f32();
+        let invert = self.inverted < 2 && roll < neg_prob;
         self.inverted = if invert { self.inverted + 1 } else { 0 };
         self.last_kind = Some(kind);
 
@@ -291,7 +297,7 @@ fn build_lyric_shots(
     start: f32,
     end: f32,
     transition: Transition,
-    line: &LyricLine,
+    line: &Line,
     pace: f32,
 ) -> Vec<MetaphorShot> {
     let dur = end - start;
@@ -299,10 +305,9 @@ fn build_lyric_shots(
         .round()
         .clamp(1.0, 7.0) as usize;
     let anchors: Vec<f32> = line
-        .segments
+        .words
         .iter()
-        .filter(|w| !w.text.trim().is_empty())
-        .map(|w| w.start)
+        .map(|w| w.start as f32)
         .filter(|&t| t > start + MIN_SHOT_SPACING && t < end - MIN_SHOT_SPACING)
         .collect();
     let mut cuts = Vec::with_capacity(count + 1);
@@ -341,6 +346,9 @@ fn build_lyric_shots(
             weights.push((ShotKind::Pullback, 5.0));
         }
         if sb.chorus {
+            if r == 0 {
+                weights.push((ShotKind::Macro, 0.0));
+            }
             for (k, w) in &mut weights {
                 if *k == ShotKind::Macro {
                     *w += 1.5;
@@ -435,9 +443,13 @@ fn pick_transition(rng: &mut SeedRng, enabled: bool, enter_chorus: bool) -> Tran
 }
 
 /// Upstream `et(lines, config)` director compiler.
-pub fn compile_program(lines: &[LyricLine], cfg: &ProgramConfig<'_>) -> MetaphorProgram {
+pub fn compile_program(lines: &[Line], cfg: &ProgramConfig<'_>) -> MetaphorProgram {
     let mut sb = ShotBuilder {
+        // Folia keeps these decisions independent of the number of camera draws.
         rng: SeedRng::from_seed(&format!("metaphor:{}", cfg.seed)),
+        compose_rng: SeedRng::from_seed(&format!("metaphor:{}:compose", cfg.seed)),
+        transition_rng: SeedRng::from_seed(&format!("metaphor:{}:transition", cfg.seed)),
+        split_rng: SeedRng::from_seed(&format!("metaphor:{}:split", cfg.seed)),
         negative: cfg.negative,
         chorus: false,
         inverted: 0,
@@ -459,7 +471,7 @@ pub fn compile_program(lines: &[LyricLine], cfg: &ProgramConfig<'_>) -> Metaphor
         let trans = if cues.is_empty() {
             Transition::Cut
         } else {
-            pick_transition(&mut sb.rng, cfg.transitions, false)
+            pick_transition(&mut sb.transition_rng, cfg.transitions, false)
         };
         let shots = build_interlude_shots(sb, start, shot_end, pace);
         cues.push(MetaphorCue {
@@ -495,7 +507,7 @@ pub fn compile_program(lines: &[LyricLine], cfg: &ProgramConfig<'_>) -> Metaphor
             let nxt = if t == segs {
                 target_end
             } else {
-                start + (span * t as f32) / segs as f32 + (sb.rng.next_f32() - 0.5) * 6.0
+                start + (span * t as f32) / segs as f32 + (sb.split_rng.next_f32() - 0.5) * 6.0
             };
             let txt = if t == 1 { first_text.clone() } else { String::new() };
             push_interlude(sb, cues, cur, nxt, txt, 0.0);
@@ -506,14 +518,14 @@ pub fn compile_program(lines: &[LyricLine], cfg: &ProgramConfig<'_>) -> Metaphor
         }
     };
 
-    let mut indexed: Vec<(usize, &LyricLine)> = lines
+    let mut indexed: Vec<(usize, &Line)> = lines
         .iter()
         .enumerate()
-        .filter(|(_, l)| l.start.is_finite() && l.full_text.chars().any(|c| c.is_alphanumeric()))
+        .filter(|(_, l)| l.start.is_finite() && l.text.chars().any(|c| c.is_alphanumeric()))
         .collect();
     indexed.sort_by(|(ia, a), (ib, b)| a.start.total_cmp(&b.start).then(ia.cmp(ib)));
 
-    let mut deduped: Vec<(usize, &LyricLine)> = Vec::with_capacity(indexed.len());
+    let mut deduped: Vec<(usize, &Line)> = Vec::with_capacity(indexed.len());
     for (idx, line) in indexed {
         if let Some((_, prev)) = deduped.last() {
             if line.start - prev.start < DEDUP_START_DELTA {
@@ -532,7 +544,7 @@ pub fn compile_program(lines: &[LyricLine], cfg: &ProgramConfig<'_>) -> Metaphor
     let mut prev_comp: Option<Composition> = None;
     for r in 0..deduped.len() {
         let (line_idx, line) = deduped[r];
-        let lead_start = cursor.max(line.start - GAP_LEAD);
+        let lead_start = cursor.max(line.start as f32 - GAP_LEAD);
         if lead_start - cursor >= GAP_INTERLUDE || (r == 0 && lead_start - cursor >= 1.2) {
             let txt = if r == 0 { title.clone() } else { String::new() };
             push_gaps(&mut sb, &mut cues, cursor, lead_start, txt);
@@ -544,10 +556,11 @@ pub fn compile_program(lines: &[LyricLine], cfg: &ProgramConfig<'_>) -> Metaphor
         } else {
             line.start + 0.2
         };
+        let sing_end = sing_end as f32;
         let tail_end = sing_end + 2.0;
         let next_lead = deduped
             .get(r + 1)
-            .map(|(_, nl)| nl.start - GAP_LEAD)
+            .map(|(_, nl)| nl.start as f32 - GAP_LEAD)
             .unwrap_or(f32::INFINITY);
         let cue_end = if next_lead - tail_end >= GAP_INTERLUDE {
             tail_end
@@ -557,21 +570,21 @@ pub fn compile_program(lines: &[LyricLine], cfg: &ProgramConfig<'_>) -> Metaphor
         if cue_end - d < MIN_CUE_DUR {
             continue;
         }
-        let is_chorus = line.mood == ParagraphMood::Chorus;
+        let is_chorus = line.is_chorus;
         let trans = if cues.is_empty() {
             Transition::Cut
         } else {
-            pick_transition(&mut sb.rng, cfg.transitions, is_chorus && !sb.chorus)
+            pick_transition(&mut sb.transition_rng, cfg.transitions, is_chorus && !sb.chorus)
         };
         sb.chorus = is_chorus;
-        let comp = pick_composition(&mut sb.rng, &line.full_text, prev_comp);
+        let comp = pick_composition(&mut sb.compose_rng, &line.text, prev_comp);
         prev_comp = Some(comp);
         let shots = build_lyric_shots(&mut sb, d, cue_end, trans, line, pace);
         cues.push(MetaphorCue {
             line_index: Some(line_idx),
             start: d,
             end: cue_end,
-            sing_start: line.start,
+            sing_start: line.start as f32,
             sing_end,
             composition: comp,
             shots,
@@ -644,10 +657,7 @@ fn fallback_focus(b: Bounds2D, seed: f32) -> FocusRect {
     }
 }
 
-fn active_word_focus(layout: &CameraLayoutRef, t: f32, seed: f32) -> FocusRect {
-    if layout.words.is_empty() {
-        return fallback_focus(layout.bounds, seed);
-    }
+pub(super) fn word_index_at(layout: &CameraLayoutRef, t: f32) -> usize {
     let mut best_idx = 0usize;
     let mut best_t0 = f32::NEG_INFINITY;
     for (i, w) in layout.words.iter().enumerate() {
@@ -656,26 +666,25 @@ fn active_word_focus(layout: &CameraLayoutRef, t: f32, seed: f32) -> FocusRect {
             best_idx = i;
         }
     }
-    let w = layout.words[best_idx];
+    best_idx
+}
+
+fn active_word_focus(layout: &CameraLayoutRef, t: f32, seed: f32) -> FocusRect {
+    if layout.words.is_empty() {
+        return fallback_focus(layout.bounds, seed);
+    }
+    let w = layout.words[word_index_at(layout, t)];
     box_focus(w.x0, w.y0, w.x1, w.y1)
 }
 
-fn active_glyph_focus(layout: &CameraLayoutRef, t: f32, seed: f32) -> FocusRect {
-    if layout.glyphs.is_empty() {
-        return fallback_focus(layout.bounds, seed);
-    }
-    let mut best = layout.glyphs[0];
+pub(super) fn glyph_at(layout: &CameraLayoutRef, t: f32) -> Option<GlyphCameraTarget> {
+    let mut best = *layout.glyphs.first()?;
     for &g in &layout.glyphs {
         if g.t0 <= t && g.t0 >= best.t0 {
             best = g;
         }
     }
-    FocusRect {
-        x: best.x,
-        y: best.y,
-        width: best.size * 0.9,
-        height: best.size * 0.9,
-    }
+    Some(best)
 }
 
 #[inline]
@@ -712,8 +721,8 @@ fn drift_wave(t: f32, phase: f32) -> f32 {
     (t * 0.23 + phase).sin() * 0.6 + (t * 0.37 + phase * 2.3).sin() * 0.4
 }
 
-/// Upstream `_t({ shot, layout, time, aspect, motion })`.
-pub fn solve_camera(
+/// Base pose before the sung-word visibility corrections in camera.rs.
+pub(super) fn planned_pose(
     shot: &MetaphorShot,
     layout: &CameraLayoutRef,
     time: f32,
@@ -741,9 +750,20 @@ pub fn solve_camera(
             dist = fit_distance(c, 1.45, aspect);
         }
         ShotKind::Macro => {
-            c = active_glyph_focus(layout, shot.start, shot.seed);
-            dist = fit_distance(c, 0.62, aspect) * o;
-            roll += 0.03 * motion * (a - 0.5);
+            let glyph = glyph_at(layout, shot.start);
+            let anchor = glyph.and_then(|g| layout.words.get(g.word));
+            let current = layout.words.get(word_index_at(layout, time));
+            if let (Some(first), Some(next)) = (anchor, current) && next.t0 > first.t0 {
+                c = box_focus(next.x0, next.y0, next.x1, next.y1);
+                dist = fit_distance(c, 1.3, aspect) * o;
+                roll *= 0.12;
+            } else {
+                c = glyph.map_or_else(|| fallback_focus(b, shot.seed), |g| FocusRect {
+                    x: g.x, y: g.y, width: g.size * 0.9, height: g.size * 0.9,
+                });
+                dist = fit_distance(c, 0.8, aspect) * o;
+                roll += 0.03 * motion * (a - 0.5);
+            }
         }
         ShotKind::Dutch => {
             dist = fit_distance(s, 1.1, aspect) * o;

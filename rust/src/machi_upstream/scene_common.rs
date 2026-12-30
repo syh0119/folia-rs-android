@@ -45,6 +45,7 @@ pub struct GlowBatch {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TexturedKind {
     SignAtlas,
+    KowloonSign(usize), // 0 steady, 1/2 independent flicker groups
     SignAtlasAdditive,
     StationPylon,
     StationVacancy,

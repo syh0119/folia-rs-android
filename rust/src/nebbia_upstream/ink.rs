@@ -6,10 +6,10 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock, mpsc};
 
+use crate::lumiere_upstream::glyphs::font_system;
 use cosmic_text::{
     Attrs, Buffer, Family, Metrics, Shaping, SwashCache, SwashContent, SwashImage, Weight,
 };
-use crate::lumiere_upstream::glyphs::font_system;
 
 /// Lyric stack from the original `BUILTIN_FONT_STACKS.sans`. Built-in themes have no custom family,
 /// so `resolveThemeFontStack` is this list and `resolveThemeFontWeight(theme, 600)` is 600.
@@ -67,33 +67,18 @@ impl Stroke {
 pub fn warm(lyrics: &crate::lumiere_upstream::core::Lyrics) {
     start_stroke_load();
     let id = text_id(lyrics);
-    let mut seen = warmed().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut seen = warmed()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     if !seen.insert(id) {
         return;
     }
     drop(seen);
-    let mut chars = Vec::new();
-    for line in &lyrics.lines {
-        for ch in line.text.chars() {
-            if !ch.is_whitespace() && !chars.contains(&ch) {
-                chars.push(ch);
-            }
-        }
-    }
-    if let Some(title) = lyrics.title.as_deref() {
-        for ch in title.chars() {
-            if !ch.is_whitespace() && !chars.contains(&ch) {
-                chars.push(ch);
-            }
-        }
-    }
-    if let Some(artist) = lyrics.artist.as_deref() {
-        for ch in artist.chars() {
-            if !ch.is_whitespace() && !chars.contains(&ch) {
-                chars.push(ch);
-            }
-        }
-    }
+    let mut unique = std::collections::HashSet::new();
+    let chars = ink_texts(lyrics)
+        .flat_map(str::chars)
+        .filter(|c| !c.is_whitespace() && unique.insert(*c))
+        .collect();
     let _ = worker().send(chars);
 }
 
@@ -109,7 +94,12 @@ pub fn glyph(ch: char) -> Option<std::sync::Arc<Ink>> {
     if ch == DOODLE {
         return Some(doodle_ink());
     }
-    glyphs().lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&ch).cloned().flatten()
+    glyphs()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&ch)
+        .cloned()
+        .flatten()
 }
 
 fn doodle_ink() -> std::sync::Arc<Ink> {
@@ -128,7 +118,10 @@ fn doodle_ink() -> std::sync::Arc<Ink> {
             cum.push(cum.last().copied().unwrap_or(0.0) + dx.hypot(dy));
         }
         let len = cum.last().copied().unwrap_or(0.0);
-        std::sync::Arc::new(Ink { total: len, strokes: vec![Stroke { pts, cum, len }] })
+        std::sync::Arc::new(Ink {
+            total: len,
+            strokes: vec![Stroke { pts, cum, len }],
+        })
     })
     .clone()
 }
@@ -151,37 +144,64 @@ fn warmed() -> &'static Mutex<std::collections::HashSet<u64>> {
     SEEN.get_or_init(|| Mutex::new(std::collections::HashSet::new()))
 }
 
+// source_line writes word text, which can differ from the displayed full line.
+// Keep the cache key and the warm-up queue on exactly the same inputs.
+fn ink_texts(lyrics: &crate::lumiere_upstream::core::Lyrics) -> impl Iterator<Item = &str> {
+    lyrics.lines.iter().flat_map(|line| {
+        std::iter::once(line.text.as_str()).chain(line.words.iter().map(|w| w.text.as_str()))
+    }).chain(lyrics.title.as_deref()).chain(lyrics.artist.as_deref())
+}
+
 fn text_id(lyrics: &crate::lumiere_upstream::core::Lyrics) -> u64 {
-    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
-    for line in &lyrics.lines {
-        for unit in line.text.encode_utf16() {
-            hash = hash.wrapping_mul(0x0000_0100_0000_01b3).wrapping_add(u64::from(unit));
-        }
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut hash = DefaultHasher::new();
+    for text in ink_texts(lyrics) {
+        text.hash(&mut hash);
     }
-    hash
+    hash.finish()
+}
+
+#[test]
+fn warm_key_includes_title_and_artist_even_with_identical_lines() {
+    use crate::lumiere_upstream::core::Lyrics;
+    let mut song = Lyrics::default();
+    let empty = text_id(&song);
+    song.title = Some("Rain".into());
+    let title = text_id(&song);
+    assert_ne!(empty, title);
+    song.artist = Some("Sky".into());
+    assert_ne!(title, text_id(&song));
 }
 
 fn worker() -> &'static mpsc::Sender<Vec<char>> {
     static TX: OnceLock<mpsc::Sender<Vec<char>>> = OnceLock::new();
     TX.get_or_init(|| {
         let (tx, rx) = mpsc::channel::<Vec<char>>();
-        let spawned = std::thread::Builder::new().name("folia-nebbia-ink".to_owned()).spawn(move || {
-            while let Ok(chars) = rx.recv() {
-                for ch in chars {
-                    if glyphs().lock().unwrap_or_else(std::sync::PoisonError::into_inner).contains_key(&ch) {
-                        continue;
+        let spawned = std::thread::Builder::new()
+            .name("folia-nebbia-ink".to_owned())
+            .spawn(move || {
+                while let Ok(chars) = rx.recv() {
+                    for ch in chars {
+                        if glyphs()
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .contains_key(&ch)
+                        {
+                            continue;
+                        }
+                        let built = build_ink(ch).map(std::sync::Arc::new);
+                        let mut slot = glyphs()
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        if slot.contains_key(&ch) {
+                            continue;
+                        }
+                        let built = stroke_ink(ch).or(built);
+                        slot.insert(ch, built);
+                        EPOCH.fetch_add(1, Ordering::Relaxed);
                     }
-                    let built = build_ink(ch).map(std::sync::Arc::new);
-                    let mut slot = glyphs().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                    if slot.contains_key(&ch) {
-                        continue;
-                    }
-                    let built = stroke_ink(ch).or(built);
-                    slot.insert(ch, built);
-                    EPOCH.fetch_add(1, Ordering::Relaxed);
                 }
-            }
-        });
+            });
         if let Err(err) = spawned {
             log::error!("nebbia skeleton thread did not start: {err}");
         }
@@ -190,31 +210,39 @@ fn worker() -> &'static mpsc::Sender<Vec<char>> {
 }
 
 fn build_ink(ch: char) -> Option<Ink> {
-    stroke_ink(ch).map(|ink| (*ink).clone()).or_else(|| skeleton(ch))
+    stroke_ink(ch)
+        .map(|ink| (*ink).clone())
+        .or_else(|| skeleton(ch))
 }
 
 type StrokeInks = HashMap<char, std::sync::Arc<Ink>>;
 
 fn stroke_inks() -> &'static Mutex<Option<StrokeInks>> {
-    static INKS: std::sync::LazyLock<Mutex<Option<StrokeInks>>> = std::sync::LazyLock::new(|| Mutex::new(None));
+    static INKS: std::sync::LazyLock<Mutex<Option<StrokeInks>>> =
+        std::sync::LazyLock::new(|| Mutex::new(None));
     &INKS
 }
 
-fn stroke_ink(ch: char) -> Option<std::sync::Arc<Ink>> {
-    stroke_inks().lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_ref()?.get(&ch).cloned()
+pub(crate) fn stroke_ink(ch: char) -> Option<std::sync::Arc<Ink>> {
+    stroke_inks()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .as_ref()?
+        .get(&ch)
+        .cloned()
 }
 
-fn start_stroke_load() {
+pub(crate) fn start_stroke_load() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
-        let spawned = std::thread::Builder::new().name("folia-nebbia-strokes".to_owned()).spawn(|| {
-            match super::strokes::load_default() {
+        let spawned = std::thread::Builder::new()
+            .name("folia-nebbia-strokes".to_owned())
+            .spawn(|| match super::strokes::load_default() {
                 Ok(map) => adopt_strokes(map),
                 Err(_err) => {
                     log::debug!("nebbia stroke medians stay on the font skeleton");
                 }
-            }
-        });
+            });
         if let Err(err) = spawned {
             log::error!("nebbia stroke loader did not start: {err}");
         }
@@ -224,14 +252,20 @@ fn start_stroke_load() {
 fn adopt_strokes(map: super::strokes::Medians) {
     let inks: StrokeInks = map
         .into_iter()
-        .filter_map(|(ch, polys)| ink_from_polylines(polys).map(|ink| (ch, std::sync::Arc::new(ink))))
+        .filter_map(|(ch, polys)| {
+            ink_from_polylines(polys).map(|ink| (ch, std::sync::Arc::new(ink)))
+        })
         .collect();
     {
-        let mut slot = stroke_inks().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut slot = stroke_inks()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         *slot = Some(inks.clone());
     }
     STROKES_EPOCH.fetch_add(1, Ordering::Relaxed);
-    let mut glyphs = glyphs().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut glyphs = glyphs()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut changed = false;
     for (ch, entry) in glyphs.iter_mut() {
         if let Some(ink) = inks.get(ch) {
@@ -252,7 +286,11 @@ pub fn ink_from_polylines(polys: Vec<Vec<(f32, f32)>>) -> Option<Ink> {
         .filter(|stroke| stroke.len > 0.005)
         .collect();
     let total = strokes.iter().map(|stroke| stroke.len).sum();
-    if strokes.is_empty() { None } else { Some(Ink { strokes, total }) }
+    if strokes.is_empty() {
+        None
+    } else {
+        Some(Ink { strokes, total })
+    }
 }
 
 fn glyphs() -> &'static Mutex<HashMap<char, Option<std::sync::Arc<Ink>>>> {
@@ -270,13 +308,20 @@ fn skeleton(ch: char) -> Option<Ink> {
         .into_iter()
         .map(|poly| {
             let simplified = chaikin(&rdp(&poly, 1.2), 2);
-            let pts: Vec<(f32, f32)> = simplified.into_iter().map(|(x, y)| (x / SK as f32, y / SK as f32)).collect();
+            let pts: Vec<(f32, f32)> = simplified
+                .into_iter()
+                .map(|(x, y)| (x / SK as f32, y / SK as f32))
+                .collect();
             measure_stroke(pts)
         })
         .filter(|stroke| stroke.len > 0.005)
         .collect();
     let total = strokes.iter().map(|stroke| stroke.len).sum();
-    if strokes.is_empty() { None } else { Some(Ink { strokes, total }) }
+    if strokes.is_empty() {
+        None
+    } else {
+        Some(Ink { strokes, total })
+    }
 }
 
 fn measure_stroke(pts: Vec<(f32, f32)>) -> Stroke {
@@ -295,7 +340,9 @@ fn raster(ch: char) -> Option<Vec<u8>> {
     thread_local! {
         static CACHE: std::cell::RefCell<SwashCache> = std::cell::RefCell::new(SwashCache::new());
     }
-    let mut fonts = font_system().write().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut fonts = font_system()
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let system = fonts.raw();
     let metrics = Metrics::new(SK as f32 * 0.78, SK as f32);
     let mut buffer = Buffer::new(system, metrics);
@@ -308,17 +355,28 @@ fn raster(ch: char) -> Option<Vec<u8>> {
         view.set_text(&text, &attrs, Shaping::Advanced);
         view.shape_until_scroll(true);
         view.layout_runs()
-            .flat_map(|run| run.glyphs.iter().map(|glyph| glyph.physical((0.0, run.line_y), 1.0)).collect::<Vec<_>>())
+            .flat_map(|run| {
+                run.glyphs
+                    .iter()
+                    .map(|glyph| glyph.physical((0.0, run.line_y), 1.0))
+                    .collect::<Vec<_>>()
+            })
             .collect::<Vec<_>>()
     };
     CACHE.with(|slot| {
         let mut cache = slot.borrow_mut();
         let mut pixels = vec![0u8; SK * SK];
         for physical in placed {
-            let Some(image) = cache.get_image(system, physical.cache_key).as_ref() else { continue };
+            let Some(image) = cache.get_image(system, physical.cache_key).as_ref() else {
+                continue;
+            };
             blit_mask(&mut pixels, physical.x, physical.y, image);
         }
-        if pixels.iter().any(|v| *v > 110) { Some(pixels) } else { None }
+        if pixels.iter().any(|v| *v > 110) {
+            Some(pixels)
+        } else {
+            None
+        }
     })
 }
 
@@ -340,7 +398,9 @@ fn face_has(system: &mut cosmic_text::FontSystem, name: &str, ch: char) -> bool 
         style: Style::Normal,
     });
     let Some(id) = id else { return false };
-    let Some(font) = system.get_font(id) else { return false };
+    let Some(font) = system.get_font(id) else {
+        return false;
+    };
     font.as_swash().charmap().map(ch) != 0
 }
 
@@ -377,7 +437,12 @@ fn blit_mask(pixels: &mut [u8], x: i32, y: i32, image: &SwashImage) {
 
 fn thin(img: &mut [u8]) {
     let at = |img: &[u8], x: i32, y: i32| -> u8 {
-        if x < 0 || y < 0 || x >= SK as i32 || y >= SK as i32 || img[(y as usize) * SK + x as usize] <= 110 {
+        if x < 0
+            || y < 0
+            || x >= SK as i32
+            || y >= SK as i32
+            || img[(y as usize) * SK + x as usize] <= 110
+        {
             0
         } else {
             1
@@ -439,10 +504,28 @@ fn thin(img: &mut [u8]) {
 
 fn trace(img: &[u8]) -> Vec<Vec<(f32, f32)>> {
     let on = |x: i32, y: i32| {
-        x >= 0 && y >= 0 && x < SK as i32 && y < SK as i32 && img[(y as usize) * SK + x as usize] > 110
+        x >= 0
+            && y >= 0
+            && x < SK as i32
+            && y < SK as i32
+            && img[(y as usize) * SK + x as usize] > 110
     };
-    let neighbors: [(i32, i32); 8] = [(1, 0), (0, 1), (-1, 0), (0, -1), (1, 1), (-1, 1), (-1, -1), (1, -1)];
-    let deg = |x: i32, y: i32| neighbors.iter().filter(|(dx, dy)| on(x + dx, y + dy)).count();
+    let neighbors: [(i32, i32); 8] = [
+        (1, 0),
+        (0, 1),
+        (-1, 0),
+        (0, -1),
+        (1, 1),
+        (-1, 1),
+        (-1, -1),
+        (1, -1),
+    ];
+    let deg = |x: i32, y: i32| {
+        neighbors
+            .iter()
+            .filter(|(dx, dy)| on(x + dx, y + dy))
+            .count()
+    };
     let mut seen = vec![false; SK * SK];
     let mut polys = Vec::new();
     let walk = |sx: i32, sy: i32, seen: &mut [bool], polys: &mut Vec<Vec<(f32, f32)>>| {
@@ -505,7 +588,9 @@ fn trace(img: &[u8]) -> Vec<Vec<(f32, f32)>> {
     }
     polys.sort_by(|a, b| {
         let min = |poly: &[(f32, f32)], axis: usize| {
-            poly.iter().map(|p| if axis == 0 { p.0 } else { p.1 }).fold(f32::INFINITY, f32::min)
+            poly.iter()
+                .map(|p| if axis == 0 { p.0 } else { p.1 })
+                .fold(f32::INFINITY, f32::min)
         };
         ((min(a, 1) - min(b, 1)) * 0.6 + (min(a, 0) - min(b, 0))).total_cmp(&0.0)
     });
@@ -521,7 +606,12 @@ fn rdp(pts: &[(f32, f32)], eps: f32) -> Vec<(f32, f32)> {
     let len = ((b.0 - a.0).powi(2) + (b.1 - a.1).powi(2)).sqrt().max(1.0);
     let mut idx = 0;
     let mut dmax = 0.0;
-    for (i, p) in pts.iter().enumerate().skip(1).take(pts.len().saturating_sub(2)) {
+    for (i, p) in pts
+        .iter()
+        .enumerate()
+        .skip(1)
+        .take(pts.len().saturating_sub(2))
+    {
         let d = ((b.0 - a.0) * (a.1 - p.1) - (a.0 - p.0) * (b.1 - a.1)).abs() / len;
         if d > dmax {
             dmax = d;

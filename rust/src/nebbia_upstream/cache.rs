@@ -46,9 +46,16 @@ impl Buildings {
         let layers = std::array::from_fn(|index| {
             let level = index / 2;
             let [_, y0, y1] = LEVELS[level];
-            let density = if level == 0 { f64::from(canvas[1]) * 0.5 } else { f64::from(canvas[1].div_ceil(4)) };
+            let density = if level == 0 {
+                f64::from(canvas[1]) * 0.5
+            } else {
+                f64::from(canvas[1].div_ceil(4))
+            };
             let density = density.min(f64::from(device.limits().max_texture_dimension_2d) / span);
-            let size = [(span * density).ceil().max(1.0) as u32, ((y1 - y0) * density).ceil().max(1.0) as u32];
+            let size = [
+                (span * density).ceil().max(1.0) as u32,
+                ((y1 - y0) * density).ceil().max(1.0) as u32,
+            ];
             let fill = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("folia-nebbia-building-fill"),
                 size: std::mem::size_of::<Fill>() as u64,
@@ -59,8 +66,14 @@ impl Buildings {
                 label: Some("folia-nebbia-building-fill"),
                 layout: &fill_layout,
                 entries: &[
-                    wgpu::BindGroupEntry { binding: 0, resource: uniform.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 16, resource: fill.as_entire_binding() },
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: uniform.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 16,
+                        resource: fill.as_entire_binding(),
+                    },
                 ],
             });
             Layer {
@@ -81,7 +94,13 @@ impl Buildings {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        Self { layers, span, aspect, palette: [[0.0; 3]; 5], state }
+        Self {
+            layers,
+            span,
+            aspect,
+            palette: [[0.0; 3]; 5],
+            state,
+        }
     }
 
     pub fn entries(&self) -> [wgpu::BindGroupEntry<'_>; 7] {
@@ -96,16 +115,28 @@ impl Buildings {
     }
 
     // Schedules at most one full texture per frame; a level is usable only after both layers are filled.
-    pub fn prepare(&mut self, queue: &wgpu::Queue, uniforms: &Uniforms) {
-        let colors = [uniforms.sky0, uniforms.sky1, uniforms.la, uniforms.lb, uniforms.lc].map(|c| [c[0], c[1], c[2]]);
-        if colors != self.palette {
+    pub fn prepare(&mut self, queue: &wgpu::Queue, uniforms: &Uniforms, paused: bool) {
+        let colors = [
+            uniforms.sky0,
+            uniforms.sky1,
+            uniforms.la,
+            uniforms.lb,
+            uniforms.lc,
+        ]
+        .map(|c| [c[0], c[1], c[2]]);
+        let palette_changed = colors != self.palette;
+        if palette_changed {
             for layer in &mut self.layers {
                 layer.valid = false;
             }
             self.palette = colors;
         }
         let t = f64::from(uniforms.time * uniforms.bus);
-        let mut full = false;
+        // A cache level is usable only once both its far and near layers
+        // have been filled. Rebuild one complete level per playing frame.
+        // While paused keep sampling the same levels (the shader draws the
+        // others directly), even across lyric seeks and repeated presents.
+        let mut full_level = None;
         for (index, layer) in self.layers.iter_mut().enumerate() {
             layer.runs = [[0; 2]; 2];
             layer.valid &= layer.drawn.load(Ordering::Relaxed);
@@ -123,10 +154,10 @@ impl Buildings {
                 (previous, next)
             } else {
                 layer.valid = false;
-                if full {
+                if (paused && !palette_changed) || full_level.is_some_and(|level| level != index / 2) {
                     continue;
                 }
-                full = true;
+                full_level = Some(index / 2);
                 layer.lo = lo - SLACK / 4.0;
                 layer.hi = layer.lo + self.span;
                 (layer.lo, layer.hi)
@@ -138,13 +169,23 @@ impl Buildings {
             let [blur, y0, y1] = LEVELS[index / 2];
             let fill = Fill {
                 geo: [y0 as f32, y1 as f32, self.span as f32, blur as f32],
-                params: [x0 as f32, (index % 2) as f32, layer.size[0] as f32, layer.size[1] as f32],
+                params: [
+                    x0 as f32,
+                    (index % 2) as f32,
+                    layer.size[0] as f32,
+                    layer.size[1] as f32,
+                ],
             };
             queue.write_buffer(&layer.uniform, 0, bytemuck::bytes_of(&fill));
         }
         let geo: [[f32; 4]; 3] = std::array::from_fn(|i| {
             let on = self.layers[i * 2].valid && self.layers[i * 2 + 1].valid;
-            [LEVELS[i][1] as f32, LEVELS[i][2] as f32, self.span as f32, f32::from(on)]
+            [
+                LEVELS[i][1] as f32,
+                LEVELS[i][2] as f32,
+                self.span as f32,
+                f32::from(on),
+            ]
         });
         queue.write_buffer(&self.state, 0, bytemuck::cast_slice(&geo));
     }
@@ -159,7 +200,10 @@ impl Buildings {
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: &layer.view,
                     resolve_target: None,
-                                        ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    },
                 })],
                 ..Default::default()
             });
@@ -182,5 +226,8 @@ fn ring_columns(a: f64, b: f64, span: f64, width: u32) -> (f64, [[u32; 2]; 2]) {
     let count = ((b / span * f64::from(width)).ceil() - ca).clamp(0.0, f64::from(width)) as u32;
     let start = (ca as i64).rem_euclid(i64::from(width)) as u32;
     let first = count.min(width - start);
-    (ca * span / f64::from(width), [[start, first], [0, count - first]])
+    (
+        ca * span / f64::from(width),
+        [[start, first], [0, count - first]],
+    )
 }

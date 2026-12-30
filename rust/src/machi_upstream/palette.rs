@@ -121,13 +121,22 @@ impl SeedRng {
         Self { state: seed }
     }
 
-    pub fn next_f32(&mut self) -> f32 {
+    fn next_u32(&mut self) -> u32 {
         self.state = self.state.wrapping_add(1831565813);
         let mut t = self.state ^ (self.state >> 15);
         t = t.wrapping_mul(1 | self.state);
         let mut u = t ^ (t >> 7);
-        u = u.wrapping_mul(61 | t) ^ t;
-        ((u ^ (u >> 14)) as f32) / 4294967296.0
+        // visualizerSeedHash.ts adds the product to t before XOR.
+        u = t.wrapping_add(u.wrapping_mul(61 | t)) ^ t;
+        u ^ (u >> 14)
+    }
+
+    pub fn next_f32(&mut self) -> f32 {
+        self.next_u32() as f32 / 4294967296.0
+    }
+
+    pub(super) fn next_unit(&mut self) -> f64 {
+        self.next_u32() as f64 / 4294967296.0
     }
 
     pub fn range(&mut self, lo: f32, hi: f32) -> f32 {
@@ -318,7 +327,7 @@ pub fn mul_linear(a: [f32; 3], k: f32) -> [f32; 3] {
     [a[0] * k, a[1] * k, a[2] * k]
 }
 
-fn ensure_contrast(fg: [f32; 3], bg: [f32; 3], min_ratio: f32) -> [f32; 3] {
+pub(super) fn ensure_contrast(fg: [f32; 3], bg: [f32; 3], min_ratio: f32) -> [f32; 3] {
     if contrast_ratio(fg, bg) >= min_ratio {
         return fg;
     }
@@ -345,7 +354,7 @@ fn ensure_contrast(fg: [f32; 3], bg: [f32; 3], min_ratio: f32) -> [f32; 3] {
     best
 }
 
-fn saturate_brand(c: [f32; 3], min_s: f32, min_l: f32, max_l: f32) -> [f32; 3] {
+pub(super) fn saturate_brand(c: [f32; 3], min_s: f32, min_l: f32, max_l: f32) -> [f32; 3] {
     let hsl = srgb_to_hsl(c);
     hsl_to_srgb(Hsl {
         h: hsl.h,
@@ -631,6 +640,12 @@ impl MachiPalette {
         set_srgb!("umbrella", umbrella_srgb);
 
         // Kowloon
+        if scene == ResolvedScene::Kowloon {
+            use super::scene_kowloon::blocks::{FABRICS, LAMPS};
+            for (role, color) in LAMPS.into_iter().chain(FABRICS).chain(super::scene_kowloon::BOTTLES) {
+                lin.insert(role, hex_to_linear(color));
+            }
+        }
         set_hex!("wallA", "#6b6660");
         set_hex!("wallB", "#7a6e62");
         set_hex!("wallC", "#5d666e");
@@ -1391,4 +1406,17 @@ pub fn vec2_from_slice(a: [f32; 2]) -> Vec2 {
 #[allow(dead_code)]
 pub fn vec3_from_slice(a: [f32; 3]) -> Vec3 {
     Vec3::from(a)
+}
+
+
+#[test]
+fn visualizer_seed_hash_and_mulberry32_match_utf16_reference() {
+    // Integer outputs of createVisualizerRng(key) * 2^32, before f32 rounding.
+    let key = "夜航🌠";
+    assert_eq!(hash_seed(key), 3_889_339_287);
+    let mut rng = SeedRng::from_str(key);
+    assert_eq!(
+        std::array::from_fn(|_| rng.next_u32()),
+        [92_491_162, 1_876_135_137, 1_516_840_443, 212_848_577, 1_777_434_367],
+    );
 }

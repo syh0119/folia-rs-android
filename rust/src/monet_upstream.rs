@@ -8,13 +8,14 @@
 //! square/rectangular cover-art portrait with hanger pill & gentle sway, and 72-bar / curved-line
 //! audio spectrum driven strictly by `AudioFrame` without invented beat shake.
 
+use std::borrow::Cow;
 use std::rc::Rc;
 
-use folia_core::{AudioFrame, Line, SubtitleContentMode, Theme};
+use folia_core::{AudioFrame, Line, SubtitleContentMode, Theme, Word};
 use folia_lyrics::{graphemes, is_js_space};
 
 use crate::fonts::{FontStyleKind, GlyphAtlas};
-use crate::lyrics::LyricSong;
+use crate::lyrics::{LyricSong, estimated_words};
 use crate::modes::MotionOptions;
 use crate::monet_portrait::MonetPortraitDraw;
 use crate::quad::QuadInstance;
@@ -169,18 +170,19 @@ pub fn large_screen(lw: f32) -> bool {
 }
 
 pub fn glow(time: f64, start: f64, end: f64, line_end: f64) -> f64 {
-    if time < start {
+    if time <= start {
         return 0.0;
     }
-    let dur = (end - start).max(0.05);
-    let rise = dur.min(0.22);
-    let attack = tween(0.0, 1.0, time - start, rise, Ease::OUT);
-    let tail_start = line_end.max(end);
-    if time <= tail_start {
-        attack
+    // monetLyricMotion.resolveMonetGlow uses a smooth attack and release.
+    let rise = (end - start).max(0.001) * 1.18;
+    let peak = start + rise;
+    let tail = line_end.max(end + 1.05);
+    let p = if time <= peak {
+        (time - start) / rise
     } else {
-        attack * tween(1.0, 0.0, time - tail_start, 0.28, Ease::OUT)
-    }
+        1.0 - (time - peak) / (tail - peak).max(0.18)
+    }.clamp(0.0, 1.0);
+    p * p * (3.0 - 2.0 * p)
 }
 
 // ---------------------------------------------------------------------------
@@ -611,11 +613,45 @@ pub fn blur_offsets(sigma_css: f32) -> &'static [(f32, f32)] {
 #[derive(Debug, Clone)]
 pub struct PlacedToken {
     pub text: String,
-    pub start: f64,
-    pub end: f64,
+    /// Text between authored words has a layout width but no sweep or glow.
+    pub timing: Option<(f64, f64)>,
+    sweep: Vec<SweepStep>,
     pub width_em: f32,
     pub space: bool,
     pub keyword: bool,
+}
+
+#[derive(Debug, Clone)]
+struct SweepStep {
+    start: f64,
+    end: f64,
+    /// Cumulative fraction of the word's measured advance.
+    right: f32,
+}
+
+// Interpolate within a grapheme, holding the previous edge in syllable gaps.
+fn fill_fraction(time: f64, start: f64, end: f64, steps: &[SweepStep]) -> f32 {
+    if time <= start {
+        return 0.;
+    }
+    if time >= end {
+        return 1.;
+    }
+    if steps.is_empty() {
+        return ((time - start) / (end - start).max(0.001)) as f32;
+    }
+    let mut left = 0.;
+    for step in steps {
+        if time < step.start {
+            return left;
+        }
+        if time <= step.end {
+            let u = ((time - step.start) / (step.end - step.start).max(0.001)) as f32;
+            return left + (step.right - left) * u;
+        }
+        left = step.right;
+    }
+    left
 }
 
 #[derive(Debug, Clone)]
@@ -626,6 +662,7 @@ pub struct WrappedRow {
 
 #[derive(Debug, Clone)]
 pub struct CachedLine {
+    render_end: f64,
     pub tokens: Vec<PlacedToken>,
     pub active_rows: Vec<WrappedRow>,
     pub inactive_rows: Vec<WrappedRow>,
@@ -769,63 +806,102 @@ fn is_keyword_token(text: &str) -> bool {
     }
 }
 
+/// See resolveMonetSweepWords in monetLyricsModel.ts. A single unsyllabified
+/// word covering a whole line must still let the sweep wrap onto the next row.
+fn sweep_words(song: &LyricSong, index: usize) -> Cow<'_, [Word]> {
+    let line = &song.source.lines[index];
+    if !song.has_authored_words(index) {
+        return Cow::Owned(estimated_words(&line.text, line.start, song.render_end(index)));
+    }
+    if let [word] = line.words.as_slice()
+        && word.text.trim_matches(is_js_space) == line.text.trim_matches(is_js_space)
+        && !song.source_timing.get(index)
+            .and_then(|row| row.syllables.first())
+            .is_some_and(|syllables| !syllables.is_empty())
+    {
+        let mut parts = estimated_words(&word.text, word.start, word.end);
+        if parts.len() > 1 && let Some(last) = parts.last() && last.end > word.start {
+            let scale = (word.end - word.start) / (last.end - word.start);
+            for part in &mut parts {
+                part.start = word.start + (part.start - word.start) * scale;
+                part.end = word.start + (part.end - word.start) * scale;
+            }
+            return Cow::Owned(parts);
+        }
+    }
+    Cow::Borrowed(&line.words)
+}
+
 fn build_tokens(
-    line: &Line,
+    song: &LyricSong,
+    index: usize,
     atlas: &mut GlyphAtlas,
     font_px: f32,
     scale_factor: f32,
     style: FontStyleKind,
     keyword_enabled: bool,
 ) -> Vec<PlacedToken> {
-    let mut raw: Vec<(String, f64, f64)> = Vec::new();
-    if !line.words.is_empty() {
-        for w in &line.words {
-            let trimmed = w.text.as_str();
-            if trimmed.is_empty() {
-                continue;
-            }
-            // Split multi-token chunks safely with upstream `lyric_tokens` while interpolating timing.
-            let sub = lyric_tokens(trimmed);
-            if sub.len() <= 1 {
-                raw.push((w.text.clone(), w.start, w.end));
-            } else {
-                let dur = (w.end - w.start).max(0.01);
-                let n = sub.len() as f64;
-                for (si, part) in sub.iter().enumerate() {
-                    let s = w.start + dur * (si as f64 / n);
-                    let e = w.start + dur * ((si + 1) as f64 / n);
-                    raw.push(((*part).to_owned(), s, e));
-                }
-            }
-        }
-    } else {
-        let parts = lyric_tokens(&line.text);
-        let dur = (line.end - line.start).max(0.1);
-        let n = parts.len().max(1) as f64;
-        for (pi, part) in parts.into_iter().enumerate() {
-            let s = line.start + dur * (pi as f64 / n);
-            let e = line.start + dur * ((pi + 1) as f64 / n);
-            raw.push((part.to_owned(), s, e));
-        }
-    }
-
-    let mut out = Vec::with_capacity(raw.len());
-    for (text, start, end) in raw {
+    let full_text = &song.source.lines[index].text;
+    let words = sweep_words(song, index);
+    let mut out = Vec::with_capacity(words.len());
+    let mut push = |text: &str, timing: Option<(f64, f64)>, syllables: &[(f64, f64)]| {
         let space = text.chars().all(is_js_space);
-        let w_css = if space {
-            font_px * 0.28
+        let mut sweep = Vec::new();
+        let mut measure = |s| measure_word_css(atlas, s, font_px, scale_factor, style);
+        let width = if let Some((start, end)) = timing
+            && (text.chars().nth(1).is_some() || !syllables.is_empty())
+        {
+            let parts = graphemes(text);
+            let count = parts.len();
+            let step = (end - start).max(0.) / count.max(1) as f64;
+            let mut width = 0.;
+            for (i, part) in parts.into_iter().enumerate() {
+                width += measure(&text[part]);
+                let (a, b) = if syllables.is_empty() {
+                    (start + i as f64 * step, start + (i + 1) as f64 * step)
+                } else if let Some(&pair) = syllables.get(i) {
+                    pair
+                } else {
+                    continue;
+                };
+                sweep.push(SweepStep { start: a.max(start), end: b.max(a).max(start), right: width });
+            }
+            for point in &mut sweep {
+                point.right /= width.max(f32::EPSILON);
+            }
+            width
         } else {
-            measure_word_css(atlas, &text, font_px, scale_factor, style).max(font_px * 0.18)
+            measure(text)
         };
-        let keyword = keyword_enabled && !space && is_keyword_token(&text);
+        let w_css = width.max(font_px * 0.18);
+        let keyword = timing.is_some() && keyword_enabled && !space && is_keyword_token(text);
         out.push(PlacedToken {
-            text,
-            start,
-            end,
+            text: text.to_owned(),
+            timing,
+            sweep,
             width_em: w_css / font_px.max(1.0),
             space,
             keyword,
         });
+    };
+
+    // buildMonetDisplayTokens matches forward from the previous word in fullText.
+    // Timed phrases are atomic. Static gaps may wrap like ordinary inline text.
+    let mut rest = full_text.as_str();
+    let details = song.source_timing.get(index).filter(|_| matches!(words, Cow::Borrowed(_)));
+    for (i, word) in words.iter().enumerate().filter(|(_, w)| !w.text.is_empty()) {
+        let Some((gap, tail)) = rest.split_once(word.text.as_str()) else {
+            continue;
+        };
+        for part in lyric_tokens(gap) {
+            push(part, None, &[]);
+        }
+        let syllables = details.and_then(|row| row.syllables.get(i)).map_or(&[][..], Vec::as_slice);
+        push(&word.text, Some((word.start, word.end)), syllables);
+        rest = tail;
+    }
+    for part in lyric_tokens(rest) {
+        push(part, None, &[]);
     }
     out
 }
@@ -1408,9 +1484,10 @@ impl MonetCache {
         let sub_line_h = layout.sub_px * 1.28;
 
         let mut cached_lines = Vec::with_capacity(song.source.lines.len());
-        for line in &song.source.lines {
+        for (index, line) in song.source.lines.iter().enumerate() {
             let tokens = build_tokens(
-                line,
+                song,
+                index,
                 atlas,
                 layout.font_px,
                 scale_factor,
@@ -1448,6 +1525,7 @@ impl MonetCache {
             let inactive_height = (inactive_rows.len().max(1) as f32) * inactive_line_h;
 
             cached_lines.push(CachedLine {
+                render_end: song.render_end(index),
                 tokens,
                 active_rows,
                 inactive_rows,
@@ -1748,10 +1826,9 @@ fn draw_rail(
                     theme.primary.mix(theme.accent, 0.72)
                 };
 
-                if is_active {
-                    let dur = (tok.end - tok.start).max(0.02);
-                    let progress = ((time - tok.start) / dur).clamp(0.0, 1.0) as f32;
-                    let word_glow = glow(time, tok.start, tok.end, line.end) as f32;
+                if is_active && let Some((start, end)) = tok.timing {
+                    let progress = fill_fraction(time, start, end, &tok.sweep);
+                    let word_glow = glow(time, start, end, cache.render_end) as f32;
                     let glow_mult = if line.is_chorus { 1.0 } else { 0.88 };
                     let glow_rad_em = if line.is_chorus { 0.45 } else { 0.28 };
                     let glow_alpha = word_glow * glow_mult * 0.42 * alpha;
@@ -1814,7 +1891,7 @@ fn draw_rail(
                             );
                         } else {
                             let soft_px = (eff_font_px * 0.45).clamp(6.0, 16.0);
-                            let soft_01 = (soft_px / tok_w.max(1.0)).clamp(0.05, 0.5);
+                            let soft_01 = soft_px / tok_w.max(1.0);
                             let front_01 = (progress + soft_01 * progress).min(1.0 + soft_01);
                             let solid_01 = (front_01 - soft_01).max(0.0);
                             emit_word_exact(
@@ -1833,13 +1910,14 @@ fn draw_rail(
                         }
                     }
                 } else {
-                    // Inactive line: 7/13-tap Gaussian blur stack matching upstream `ink.rs`
-                    let ink_rgb = if vis.tone.kind == LineToneKind::Passed {
+                    // Static text stays in the line's base color even after a word has passed.
+                    // Active lines have a single tap, inactive lines use the blur stack.
+                    let ink_rgb = if tok.timing.is_some() && vis.tone.kind == LineToneKind::Passed {
                         token_base_rgb.mix(theme.accent, 0.25)
                     } else {
                         token_base_rgb
                     };
-                    let col = rgba(ink_rgb, tap_alpha);
+                    let col = rgba(ink_rgb, if is_active { 0.34 * tap_alpha } else { tap_alpha });
                     for &(ox, oy) in offsets {
                         let tf = Transform2D::IDENTITY.translate(cx + ox * blur_sigma, row_cy + oy * blur_sigma);
                         emit_word_exact(
@@ -2099,5 +2177,103 @@ fn emit_word_exact(
             color,
             params: [word_tf.rot, kind, pz, pw],
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lyrics::build_song_from_lrc;
+
+    #[test]
+    fn rail_keeps_static_gaps_and_ordered_phrase_times_after_rotation() {
+        let song = build_song_from_lrc(
+            r#"{"lines":[{"t":0,"d":5000,"x":"“Go,  Go — 未唱的星空！”","tr":"重来",
+                "w":[{"t":250,"d":500,"x":"Go"},{"t":750,"d":100,"x":"missing"},
+                     {"t":1000,"d":750,"x":"Go"},{"t":2000,"d":2000,"x":"星空"}]}]}"#,
+            6000,
+        ).unwrap();
+        let mut cache = MonetCache::default();
+        let mut atlas = GlyphAtlas::for_migrated_styles();
+        for (width, height) in [(960., 540.), (540., 960.)] {
+            let opts = MotionOptions { translation: false, ..Default::default() };
+            let prepared = cache.ensure_prepared(&song, opts, width, height, 1., &mut atlas);
+            let line = &prepared.cached_lines[0];
+            let tokens = &line.tokens;
+            let text: String = tokens.iter().map(|t| t.text.as_str()).collect();
+            assert_eq!(text, song.source.lines[0].text);
+            let sung: Vec<_> = tokens.iter().filter_map(|t| t.timing.map(|s| (t.text.as_str(), s))).collect();
+            assert_eq!(sung, [("Go", (0.25, 0.75)), ("Go", (1., 1.75)), ("星空", (2., 4.))]);
+            assert!(tokens.iter().filter(|t| t.timing.is_none()).all(|t| !t.keyword));
+            let space = |s: &str| tokens.iter().find(|t| t.text == s).unwrap();
+            assert!(space("  ").space && space("  ").width_em > space(" ").width_em);
+            for rows in [&line.active_rows, &line.inactive_rows] {
+                let visible: String = rows.iter().flat_map(|r| &r.tokens)
+                    .map(|&i| tokens[i].text.as_str()).collect();
+                assert_eq!(visible.replace(' ', ""), text.replace(' ', ""));
+            }
+            assert!(line.translation_rows.is_empty());
+            let translated = cache.ensure_prepared(&song, MotionOptions { translation: true, ..opts },
+                width, height, 1., &mut atlas);
+            assert_eq!(translated.cached_lines[0].translation_rows.concat(), "重来");
+            assert!(translated.cached_lines[0].active_height > line.active_height);
+        }
+    }
+
+    #[test]
+    fn sweep_follows_syllable_gaps_and_glow_releases_at_render_end() {
+        let song = build_song_from_lrc(
+            r#"{"lines":[{"t":0,"d":4000,"x":"Wi","w":[
+                {"x":"Wi","t":1000,"d":2000,"syllables":[
+                    {"x":"W","t":1000,"d":200},{"x":"i","t":2000,"d":1000}]}]}]}"#,
+            5000,
+        ).unwrap();
+        let mut cache = MonetCache::default();
+        let mut atlas = GlyphAtlas::for_migrated_styles();
+        let p = cache.ensure_prepared(&song, MotionOptions::default(), 960., 540., 1., &mut atlas);
+        let steps = &p.cached_lines[0].tokens[0].sweep;
+        assert_eq!(steps.len(), 2);
+        let fraction = |t| fill_fraction(t, 1., 3., steps);
+        assert!(steps[0].right > 0. && steps[0].right < 1.);
+        assert!((fraction(1.1) - steps[0].right * 0.5).abs() < 1e-6);
+        assert_eq!(fraction(1.5), steps[0].right);
+        assert!((fraction(2.5) - (steps[0].right + 1.) * 0.5).abs() < 1e-6);
+        assert_eq!(fraction(3.), 1.);
+        assert!((glow(1.59, 1., 2., 5.) - 0.5).abs() < 1e-9);
+        assert!((glow(3.59, 1., 2., 5.) - 0.5).abs() < 1e-9);
+        assert_eq!(glow(5., 1., 2., 5.), 0.);
+    }
+
+    #[test]
+    fn line_only_and_single_word_use_different_sweep_windows() {
+        let mut song = build_song_from_lrc(
+            r#"{"lines":[
+                {"t":1000,"d":5000,"x":"a  longer","renderHints":{"renderEndTime":4}},
+                {"t":6000,"d":5000,"x":"a  longer","w":[{"x":"a  longer","t":6500,"d":3000}]},
+                {"t":11000,"d":3000,"x":"星光","w":[{"x":"星光","t":11500,"d":2000,
+                    "syllables":[{"x":"星","t":11500,"d":200},{"x":"光","t":11700,"d":1800}]}]}
+            ]}"#,
+            15000,
+        ).unwrap();
+        // JSON line-only input has synthetic words for older styles. The rail
+        // should treat it exactly like an empty word list from a lyric parser.
+        for empty in [false, true] {
+            if empty {
+                song.source.lines[0].words.clear();
+            }
+            let words = sweep_words(&song, 0);
+            assert_eq!(words.len(), 2);
+            assert_eq!(words[0].start, 1.0);
+            assert!((words[0].end - (1.0 + 2.7 * 1.15 / 3.05)).abs() < 1e-9);
+            assert!((words[1].end - 3.7).abs() < 1e-9);
+        }
+        let words = sweep_words(&song, 1);
+        assert_eq!(words.len(), 2);
+        assert_eq!(words[0].start, 6.5);
+        assert!((words[0].end - (6.5 + 3.0 * 1.15 / 3.05)).abs() < 1e-9);
+        assert!((words[1].end - 9.5).abs() < 1e-9);
+        let words = sweep_words(&song, 2);
+        assert_eq!(words.len(), 1);
+        assert_eq!((words[0].text.as_str(), words[0].start, words[0].end), ("星光", 11.5, 13.5));
     }
 }

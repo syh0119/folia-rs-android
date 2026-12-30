@@ -2,10 +2,16 @@
 //! (`mod.rs`, `envelopes.rs`, `place.rs`, `tuning.rs`) and `VisualizerCadenza.js`.
 //!
 //! One active line broken into word fragments scattered around a larger hero word,
-//! chased with closed-form exponential smoothing envelopes, per-word / per-grapheme glow,
+//! with separate transform, body and glow smoothing, per-grapheme timing,
 //! and gentle `audio.power` lift & float. Zero invented beat shake.
 
-use std::rc::Rc;
+use std::{cell::Cell, rc::Rc, sync::Arc};
+use unicode_segmentation::UnicodeSegmentation;
+
+use crate::fonts::classic::{EM, TextStyle, WordShape};
+
+#[path = "cadenza_upstream/shadow.rs"]
+mod shadow;
 
 use folia_core::{AnimationIntensity, Line, Theme};
 use folia_lyrics::{RenderHints, Reveal, Transition, active_line};
@@ -40,7 +46,7 @@ pub struct Timing {
     pub hold: f64,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Default, Clone, Copy)]
 pub struct WordPose {
     pub scale: f64,
     pub rotation: f64,
@@ -77,7 +83,7 @@ pub fn timing_of(line: &Line) -> Timing {
 }
 
 pub fn graphemes(text: &str) -> Vec<String> {
-    text.chars().map(|ch| ch.to_string()).collect()
+    text.graphemes(true).map(str::to_owned).collect()
 }
 
 pub fn is_cjk_text(text: &str) -> bool {
@@ -466,17 +472,16 @@ fn lag(from: f64, to: f64, elapsed: f64, rate: f64) -> f64 {
 // Placement (`cadenza/place.rs`)
 // ---------------------------------------------------------------------------
 
-/// One glyph of a placed fragment, with its left edge and sung interval.
-#[derive(Debug, Clone)]
+/// A single sung grapheme may shape to more than one drawable glyph.
 pub struct Glyph {
-    pub text: String,
     pub offset: f32,
+    shape: Arc<WordShape>,
+    shadow: Cell<Option<shadow::Shadow>>,
     pub start: f64,
     pub end: f64,
 }
 
 /// A word fragment after collision. Coordinates are pixels from the cloud's origin.
-#[derive(Debug, Clone)]
 pub struct Placement {
     pub text: String,
     pub word_index: usize,
@@ -486,6 +491,8 @@ pub struct Placement {
     pub y: f64,
     pub width: f64,
     pub height: f64,
+    /// Centre of the inner CSS line box, relative to the placement's pivot.
+    inner_y: f32,
     pub scale: f64,
     pub passed_rotate: f64,
     pub passed_drift_x: f64,
@@ -564,50 +571,74 @@ pub fn font_px(
     (chosen * FONT_SCALE * lyrics_scale).clamp(24.0, 132.0)
 }
 
-pub fn build_placements(
+fn build_layout(
     line: &Line,
+    syllables: &[Vec<(f64, f64)>],
     width: f32,
     height: f32,
     lyrics_scale: f32,
     intensity: AnimationIntensity,
     width_ratio: f64,
     style: FontStyleKind,
-    scale_factor: f32,
     atlas: &mut GlyphAtlas,
-) -> Vec<Placement> {
+) -> CadenzaLayout {
     let chars = graphemes(&line.text);
     if chars.is_empty() || width <= 0.0 || height <= 0.0 {
-        return Vec::new();
+        return CadenzaLayout {
+            placements: Vec::new(),
+            font_px: 0.0,
+        };
     }
     let px = font_px(width, chars.len(), line.words.len().max(1), lyrics_scale);
-    let widths = measure_widths(&chars, px, style, scale_factor, atlas);
+    let widths: Vec<_> = chars
+        .iter()
+        .map(|ch| {
+            let shape = atlas.classic_word(ch, text_style(style));
+            advance(ch, px, style, &shape, atlas)
+        })
+        .collect();
     let limit = max_width(width, chars.len(), width_ratio);
     let rows = wrap(&chars, &widths, limit);
     let ranges = word_ranges(line, &chars);
     let fragments = fragments(&chars, &widths, &rows, &ranges);
-    scatter(line, &fragments, px, limit, intensity, style, scale_factor, atlas)
+    let placements = scatter(
+        line, &fragments, px, limit, intensity, style, syllables, atlas,
+    );
+    CadenzaLayout {
+        placements,
+        font_px: px,
+    }
 }
 
-fn measure_widths(
-    chars: &[String],
-    font_px: f32,
+fn text_style(style: FontStyleKind) -> TextStyle {
+    TextStyle {
+        serif: matches!(
+            style,
+            FontStyleKind::SerifBold | FontStyleKind::SerifRegular
+        ),
+        bold: matches!(style, FontStyleKind::SansBold | FontStyleKind::SerifBold),
+        rtl: false,
+    }
+}
+
+fn advance(
+    ch: &str,
+    px: f32,
     style: FontStyleKind,
-    scale_factor: f32,
+    shape: &WordShape,
     atlas: &mut GlyphAtlas,
-) -> Vec<f32> {
-    chars
-        .iter()
-        .map(|glyph| {
-            let measured = measure_word_css(atlas, glyph, font_px, scale_factor, style);
-            if measured > 0.0 {
-                measured
-            } else if is_cjk_text(glyph) {
-                font_px
-            } else {
-                font_px * 0.5
-            }
-        })
-        .collect()
+) -> f32 {
+    // The DOM keeps spaces. The cached shaper trims them, so measure a space
+    // separately, at the same logical size in wrapping and glyph placement.
+    if is_space(ch) {
+        measure_word_css(atlas, ch, px, 1.0, style)
+    } else if shape.width > 0.0 {
+        shape.width * px / EM
+    } else if is_cjk_text(ch) {
+        px
+    } else {
+        px * 0.5
+    }
 }
 
 fn max_width(viewport: f32, grapheme_count: usize, width_ratio: f64) -> f32 {
@@ -787,7 +818,7 @@ fn scatter(
     max_width: f32,
     intensity: AnimationIntensity,
     style: FontStyleKind,
-    scale_factor: f32,
+    syllables: &[Vec<(f64, f64)>],
     atlas: &mut GlyphAtlas,
 ) -> Vec<Placement> {
     let line_height =
@@ -837,7 +868,9 @@ fn scatter(
             y,
             font_px,
             style,
-            scale_factor,
+            syllables
+                .get(fragments[plan.fragment].word_index)
+                .map_or(&[], Vec::as_slice),
             atlas,
             intensity,
         ));
@@ -865,7 +898,10 @@ fn emphasis_of(fragments: &[Fragment], interlude: bool) -> Vec<f64> {
     if interlude {
         return emphasis;
     }
-    let primary: Vec<_> = fragments.iter().filter(|fragment| fragment.primary).collect();
+    let primary: Vec<_> = fragments
+        .iter()
+        .filter(|fragment| fragment.primary)
+        .collect();
     let mut best: Option<(usize, f64)> = None;
     for fragment in primary
         .iter()
@@ -873,7 +909,7 @@ fn emphasis_of(fragments: &[Fragment], interlude: bool) -> Vec<f64> {
     {
         let count = fragment
             .word_len
-            .max(graphemes(&fragment.word_text).len())
+            .max(fragment.word_text.graphemes(true).count())
             .max(1);
         let semantic = if is_cjk_text(&fragment.word_text) {
             0.18
@@ -1008,7 +1044,8 @@ fn choose_spot(
 fn push_from_hero(x: &mut f64, y: &mut f64, plan: &Plan, line_index: usize, hero: &Hero) {
     let mut dx = *x + plan.width / 2.0 - hero.center_x;
     let mut dy = *y - plan.height * 0.46 - hero.center_y;
-    if dx.hypot(dy) < 1.0 {
+    let distance = dx.hypot(dy);
+    if distance < 1.0 {
         dx = if *x >= 0.0 { 1.0 } else { -1.0 };
         dy = if line_index.is_multiple_of(2) {
             -0.65
@@ -1017,10 +1054,9 @@ fn push_from_hero(x: &mut f64, y: &mut f64, plan: &Plan, line_index: usize, hero
         };
     }
     let separation = hero.width * 0.34 + plan.width * 0.52 + plan.padding * 2.0;
-    let distance = dx.hypot(dy);
     if distance < separation {
         let push = separation - distance;
-        let length = distance.max(1.0);
+        let length = dx.hypot(dy).max(1.0);
         *x += dx / length * push;
         *y += dy / length * push * 0.92;
     }
@@ -1147,7 +1183,7 @@ fn finish(
     y: f64,
     font_px: f32,
     style: FontStyleKind,
-    scale_factor: f32,
+    timings: &[(f64, f64)],
     atlas: &mut GlyphAtlas,
     intensity: AnimationIntensity,
 ) -> Placement {
@@ -1171,6 +1207,24 @@ fn finish(
     } else {
         5.0 + random(6.0) * 6.0
     };
+    // VisualizerCadenza translates the inner span by 0.42 * height minus
+    // actualBoundingBoxAscent. The renderer places a centred 1em line box.
+    let glyphs = glyphs(fragment, font_px, style, timings, atlas);
+    let mut ascent = 0.0_f32;
+    for glyph in &glyphs {
+        for pos in &glyph.shape.glyphs {
+            let glyph = atlas.classic_glyph(pos.cache_key).or_else(|| {
+                // Layout has not emitted any quads yet. Measure again after
+                // eviction so a full texture cannot cache a fallback ascent.
+                atlas.begin_classic_frame();
+                atlas.classic_glyph(pos.cache_key)
+            });
+            if let Some(g) = glyph {
+                ascent = ascent.max((g.top - pos.y as f32) * font_px / EM);
+            }
+        }
+    }
+    let ascent = if ascent > 0. { ascent } else { font_px * 0.78 };
     Placement {
         text: fragment.text.clone(),
         word_index: fragment.word_index,
@@ -1180,6 +1234,7 @@ fn finish(
         y,
         width: plan.width,
         height: plan.height,
+        inner_y: plan.height as f32 * 0.42 - ascent + font_px * 0.5,
         scale: plan.scale,
         passed_rotate: (random(3.0) - 0.5)
             * if intensity == AnimationIntensity::Chaotic {
@@ -1190,7 +1245,7 @@ fn finish(
         passed_drift_x: outward_x / length * drift + (random(7.0) - 0.5) * 2.4,
         passed_drift_y: outward_y / length * drift * 0.72 + (random(8.0) - 0.5) * 2.0,
         emphasis: plan.emphasis,
-        glyphs: glyphs(fragment, font_px, style, scale_factor, atlas),
+        glyphs,
         interlude: line.is_interlude(),
         cjk: is_cjk_text(&fragment.text),
     }
@@ -1200,32 +1255,38 @@ fn glyphs(
     fragment: &Fragment,
     font_px: f32,
     style: FontStyleKind,
-    scale_factor: f32,
+    timings: &[(f64, f64)],
     atlas: &mut GlyphAtlas,
 ) -> Vec<Glyph> {
-    let chars: Vec<char> = fragment.text.chars().collect();
     let count = fragment.word_len.max(1);
     let unit = (fragment.word_end - fragment.word_start).max(0.0) / count as f64;
-    let mut offset = 0.0_f32;
-    chars
-        .iter()
+    let mut offset = 0.0;
+    fragment
+        .text
+        .graphemes(true)
         .enumerate()
         .map(|(local, ch)| {
+            // A wrapped continuation keeps the absolute timing within the word.
             let index = fragment.start_in_word + local;
-            let start = fragment.word_start + unit * index as f64;
-            let end = if index + 1 == count {
-                fragment.word_end
-            } else {
-                fragment.word_start + unit * (index as f64 + 1.0)
-            };
-            let text = ch.to_string();
+            let (start, end) = timings.get(index).copied().unwrap_or_else(|| {
+                let a = fragment.word_start + unit * index as f64;
+                let b = if index + 1 == count {
+                    fragment.word_end
+                } else {
+                    a + unit
+                };
+                (a, b)
+            });
+            let shape = atlas.classic_word(ch, text_style(style));
+            let width = advance(ch, font_px, style, &shape, atlas);
             let glyph = Glyph {
-                text: text.clone(),
+                shape,
                 offset,
                 start,
                 end,
+                shadow: Cell::new(None),
             };
-            offset += measure_word_css(atlas, &text, font_px, scale_factor, style);
+            offset += width;
             glyph
         })
         .collect()
@@ -1243,7 +1304,7 @@ pub struct CadenzaLayout {
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct LayoutKey {
     revision: u64,
-    start_bits: u64,
+    line_index: usize,
     lw_bits: u32,
     lh_bits: u32,
     font_scale_bits: u32,
@@ -1255,6 +1316,8 @@ struct LayoutKey {
 #[derive(Default)]
 pub struct CadenzaCache {
     entries: Vec<(LayoutKey, Rc<CadenzaLayout>)>,
+    last_frame: Option<(LayoutKey, f64)>,
+    poses: Vec<WordPose>,
 }
 
 impl CadenzaCache {
@@ -1276,13 +1339,15 @@ impl CadenzaCache {
         layout
     }
 
-    /// Build the exact Cadenza quad list for playback time `t` and smoothed normalized `audio_power` (`0..=1`).
+    /// Build the Cadenza quad list for playback time `t` and smoothed normalized `audio_power` (`0..=1`).
     /// Returns background clear RGB.
     #[allow(clippy::too_many_arguments)]
     pub fn build_frame(
         &mut self,
         song: &LyricSong,
         t: f32,
+        dt: f32,
+        paused: bool,
         audio_power: f32,
         options: MotionOptions,
         width: f32,
@@ -1292,6 +1357,7 @@ impl CadenzaCache {
     ) -> [f64; 3] {
         quads.clear();
         let bg = bg_clear_color(options.daylight);
+        let last_frame = self.last_frame.take();
         let lines = &song.source.lines;
         if lines.is_empty() || width <= 0.0 || height <= 0.0 {
             return bg;
@@ -1318,7 +1384,7 @@ impl CadenzaCache {
 
         let key = LayoutKey {
             revision: song.revision,
-            start_bits: line.start.to_bits(),
+            line_index: index,
             lw_bits: lw.to_bits(),
             lh_bits: lh.to_bits(),
             font_scale_bits: options.font_scale.to_bits(),
@@ -1326,27 +1392,23 @@ impl CadenzaCache {
             serif: options.serif,
             bold: options.bold,
         };
+        atlas.begin_classic_frame();
         let layout = self.get_or_insert(key, || {
-            let px = font_px(
+            let syllables = song
+                .source_timing
+                .get(index)
+                .map_or(&[][..], |row| row.syllables.as_slice());
+            Rc::new(build_layout(
+                line,
+                syllables,
                 lw,
-                line.text.chars().count(),
-                line.words.len().max(1),
+                lh,
                 options.font_scale,
-            );
-            Rc::new(CadenzaLayout {
-                placements: build_placements(
-                    line,
-                    lw,
-                    lh,
-                    options.font_scale,
-                    intensity,
-                    WIDTH_RATIO,
-                    style,
-                    scale_factor,
-                    atlas,
-                ),
-                font_px: px,
-            })
+                intensity,
+                WIDTH_RATIO,
+                style,
+                atlas,
+            ))
         });
 
         let energy = f64::from(audio_power).clamp(0.0, 1.0);
@@ -1355,45 +1417,65 @@ impl CadenzaCache {
         let lift = (time * 2.3).sin() * (3.0 + motion_energy * 8.0);
         let line_tf = Transform2D::scale_around(lw * 0.5, lh * 0.42, line_scale, 0.0);
 
-        let mut placement_index = 0usize;
-        for bucket in buckets(&layout.placements, time, &timing) {
-            for p_idx in bucket {
-                let ctx = PaintCtx {
-                    time,
-                    theme: &theme,
-                    timing: &timing,
-                    intensity,
-                    style,
-                    lw,
-                    lh,
-                    scale_factor,
-                    lift,
-                    opacity,
-                    line_start: line.start,
-                    font_px: layout.font_px,
-                    motion_amount,
-                    glow_amount: GLOW,
-                    energy,
-                    motion_energy,
-                    index: placement_index,
-                    line_tf,
-                };
-                placement_index += 1;
-                paint_placement(quads, atlas, &layout.placements[p_idx], &ctx);
-            }
+        // Paused surfaces may only get one draw. Use the settled DOM pose then,
+        // and resume chasing from that pose. A seek never inherits another frame.
+        let dt = f64::from(dt).clamp(1.0 / 240.0, 0.05);
+        let continuous = last_frame.is_some_and(|(k, t)| k == key && time >= t && time - t <= 0.1)
+            && self.poses.len() == layout.placements.len();
+        self.last_frame = Some((key, time));
+        if !continuous {
+            self.poses.clear();
+            self.poses
+                .resize(layout.placements.len(), WordPose::default());
         }
-
-        glow::draw_translation(
-            quads,
-            atlas,
-            &theme,
-            options,
-            line,
+        let order = buckets(&layout.placements, time, &timing);
+        let mut ctx = PaintCtx {
+            time,
+            theme: &theme,
+            timing: &timing,
+            intensity,
             lw,
             lh,
             scale_factor,
+            lift,
             opacity,
-        );
+            line_start: line.start,
+            font_px: layout.font_px,
+            motion_amount,
+            glow_amount: GLOW,
+            motion_energy,
+            index: 0,
+            line_tf,
+        };
+        for (i, &p_idx) in order.iter().flatten().enumerate() {
+            ctx.index = i;
+            let previous = continuous.then_some(self.poses[p_idx]);
+            self.poses[p_idx] = animate(&layout.placements[p_idx], &ctx, previous, dt, paused);
+        }
+
+        // Keep the same pose if we have to rebuild UVs after atlas eviction.
+        for attempt in 0..2 {
+            let epoch = atlas.epoch;
+            for &i in order.iter().flatten() {
+                paint_placement(quads, atlas, &layout.placements[i], &ctx, self.poses[i]);
+            }
+            glow::draw_translation(
+                quads,
+                atlas,
+                &theme,
+                options,
+                line,
+                lw,
+                lh,
+                scale_factor,
+                opacity,
+            );
+            if attempt != 0 || (atlas.epoch == epoch && !atlas.classic_frame_overflowed()) {
+                break;
+            }
+            atlas.begin_classic_frame();
+            quads.clear();
+        }
 
         bg
     }
@@ -1417,7 +1499,6 @@ struct PaintCtx<'a> {
     theme: &'a Theme,
     timing: &'a Timing,
     intensity: AnimationIntensity,
-    style: FontStyleKind,
     lw: f32,
     lh: f32,
     scale_factor: f32,
@@ -1427,10 +1508,105 @@ struct PaintCtx<'a> {
     font_px: f32,
     motion_amount: f64,
     glow_amount: f64,
-    energy: f64,
     motion_energy: f64,
     index: usize,
     line_tf: Transform2D,
+}
+
+fn animate(
+    p: &Placement,
+    ctx: &PaintCtx<'_>,
+    previous: Option<WordPose>,
+    dt: f64,
+    paused: bool,
+) -> WordPose {
+    let time = ctx.time;
+    let instant = ctx.timing.hints.reveal == Reveal::Instant;
+    let state = status(time, ctx.timing, p.start, p.end);
+    let waiting = state == Status::Waiting;
+    let active = state == Status::Active;
+    let drift = if instant {
+        0.0
+    } else {
+        passed_drift(time, p.end)
+    };
+    let pulse = 1.0 + (time * 10.0 + p.start * 5.0).sin() * 0.04 * ctx.motion_amount;
+    let small = (p.scale * 0.5).max(0.5);
+    let local_x = (time * 1.2 + ctx.index as f64 * 0.6).sin() * ctx.motion_energy * 4.0;
+    let local_y = (time * 1.5 + ctx.index as f64 * 0.4).cos() * ctx.motion_energy * 2.5;
+    let target = WordPose {
+        scale: if instant {
+            p.scale
+        } else if waiting {
+            small
+        } else if active {
+            p.scale * 1.3 * pulse
+        } else {
+            p.scale
+        },
+        rotation: if waiting && !instant {
+            20.0
+        } else {
+            p.passed_rotate * drift
+        },
+        alpha: if active {
+            1.0
+        } else if waiting || instant {
+            0.0
+        } else if ctx.intensity == AnimationIntensity::Chaotic {
+            0.9
+        } else {
+            0.82
+        },
+        glow: glow_envelope(time, ctx.timing, p.start, p.end),
+        mix: body_mix(time, ctx.timing, p.start, p.end),
+        drift_x: local_x + p.passed_drift_x * drift,
+        drift_y: local_y + ctx.lift + p.passed_drift_y * drift,
+    };
+    if paused {
+        return target;
+    }
+    let from = if let Some(prev) = previous {
+        prev
+    } else if time - ctx.line_start > 0.05 {
+        // Reconstruct the current point for a seek into an already moving line.
+        let mut pose = motion(
+            &WordMotion {
+                scale: p.scale,
+                passed_rotate: p.passed_rotate,
+                drift_x: p.passed_drift_x,
+                drift_y: p.passed_drift_y,
+                start: p.start,
+                end: p.end,
+                line_start: ctx.line_start,
+                motion_amount: ctx.motion_amount,
+            },
+            time,
+            ctx.timing,
+            ctx.intensity,
+        );
+        pose.drift_x += local_x;
+        pose.drift_y += local_y + ctx.lift;
+        return pose;
+    } else if instant && time >= p.start {
+        return target;
+    } else {
+        WordPose {
+            scale: small,
+            rotation: target.rotation + 16.0,
+            drift_y: ctx.lift,
+            ..WordPose::default()
+        }
+    };
+    WordPose {
+        scale: lag(from.scale, target.scale, dt, 11.0),
+        rotation: lag(from.rotation, target.rotation, dt, 11.0),
+        drift_x: lag(from.drift_x, target.drift_x, dt, 11.0),
+        drift_y: lag(from.drift_y, target.drift_y, dt, 11.0),
+        alpha: lag(from.alpha, target.alpha, dt, 14.0),
+        mix: lag(from.mix, target.mix, dt, 14.0),
+        glow: lag(from.glow, target.glow, dt, 16.0),
+    }
 }
 
 fn paint_placement(
@@ -1438,30 +1614,14 @@ fn paint_placement(
     atlas: &mut GlyphAtlas,
     placement: &Placement,
     ctx: &PaintCtx<'_>,
+    posed: WordPose,
 ) {
-    let posed = motion(
-        &WordMotion {
-            scale: placement.scale,
-            passed_rotate: placement.passed_rotate,
-            drift_x: placement.passed_drift_x,
-            drift_y: placement.passed_drift_y,
-            start: placement.start,
-            end: placement.end,
-            line_start: ctx.line_start,
-            motion_amount: ctx.motion_amount,
-        },
-        ctx.time,
-        ctx.timing,
-        ctx.intensity,
-    );
     if posed.alpha * ctx.opacity < 0.015 && posed.glow * ctx.opacity < 0.015 {
         return;
     }
 
-    let local_x = (ctx.time * 1.2 + ctx.index as f64 * 0.6).sin() * ctx.motion_energy * 4.0;
-    let local_y = (ctx.time * 1.5 + ctx.index as f64 * 0.4).cos() * ctx.motion_energy * 2.5;
-    let left = f64::from(ctx.lw) * 0.5 + placement.x + posed.drift_x + local_x;
-    let baseline = f64::from(ctx.lh) * 0.42 + ctx.lift + placement.y + posed.drift_y + local_y;
+    let left = f64::from(ctx.lw) * 0.5 + placement.x + posed.drift_x;
+    let baseline = f64::from(ctx.lh) * 0.42 + placement.y + posed.drift_y;
     let anchor_x = (left + placement.width * 0.5) as f32;
     let anchor_y = (baseline - placement.height * 0.42) as f32;
 
@@ -1469,85 +1629,232 @@ fn paint_placement(
         .line_tf
         .translate(anchor_x, anchor_y)
         .rotate((posed.rotation as f32).to_radians())
-        .scale(posed.scale as f32);
+        .scale(posed.scale as f32)
+        .translate(0., placement.inner_y);
 
-    paint_glow(
-        quads,
-        atlas,
-        placement,
-        ctx,
-        word_tf,
-        posed.glow * ctx.opacity,
-        1.0 + ctx.energy * 0.22,
-    );
-
+    // The transparent glow span sits behind the entire body.
+    let split =
+        ctx.timing.hints.reveal == Reveal::Normal && !placement.cjk && placement.glyphs.len() > 1;
+    let unit = ctx.font_px / EM;
+    let scale = word_tf.scale * ctx.scale_factor;
+    let left = -(placement.width as f32) * 0.5;
+    let word_glow = glow_envelope(ctx.time, ctx.timing, placement.start, placement.end);
+    for glyph in &placement.glyphs {
+        let envelope = if split {
+            char_glow(ctx.time, placement.end, glyph.start, glyph.end)
+        } else {
+            word_glow
+        };
+        let intensity = (posed.glow * envelope * ctx.glow_amount) as f32;
+        if intensity <= 0.01 || glyph.shape.glyphs.is_empty() {
+            continue;
+        }
+        let sprite = match glyph.shadow.get().filter(|s| s.epoch == atlas.epoch) {
+            Some(s) => s,
+            None => {
+                let Some(s) = shadow::build(atlas, &glyph.shape, ctx.font_px) else {
+                    continue;
+                };
+                glyph.shadow.set(Some(s));
+                s
+            }
+        };
+        let (x, y) = word_tf.apply_point(left + glyph.offset + sprite.center[0], sprite.center[1]);
+        for alpha in shadow::layers(intensity) {
+            quads.push(QuadInstance {
+                center: [x * ctx.scale_factor, y * ctx.scale_factor],
+                half_size: sprite.half.map(|n| n * scale),
+                uv_rect: sprite.uv,
+                color: rgba(ctx.theme.accent, alpha * ctx.opacity as f32),
+                params: [word_tf.rot, 0.0, 0.0, 0.0],
+            });
+        }
+    }
     let alpha = (posed.alpha * ctx.opacity) as f32;
-    if alpha > 0.002 {
-        let body = ctx.theme.primary.mix(ctx.theme.accent, posed.mix as f32);
-        glow::emit_word_quads(
-            quads,
-            atlas,
-            &placement.text,
-            ctx.font_px,
-            ctx.style,
-            word_tf,
-            ctx.scale_factor,
-            rgba(body, alpha),
-        );
+    if alpha <= 0.002 {
+        return;
+    }
+    let body = ctx.theme.primary.mix(ctx.theme.accent, posed.mix as f32);
+    for glyph in &placement.glyphs {
+        for pos in &glyph.shape.glyphs {
+            let Some(g) = atlas.classic_glyph(pos.cache_key) else {
+                continue;
+            };
+            if g.width == 0.0 || g.height == 0.0 {
+                continue;
+            }
+            let (x, y) = word_tf.apply_point(
+                left + glyph.offset + (pos.x as f32 + g.left + g.width * 0.5) * unit,
+                (glyph.shape.baseline + pos.y as f32 - g.top + g.height * 0.5) * unit,
+            );
+            quads.push(QuadInstance {
+                center: [x * ctx.scale_factor, y * ctx.scale_factor],
+                half_size: [g.width * unit * scale * 0.5, g.height * unit * scale * 0.5],
+                uv_rect: [g.u0, g.v0, g.u1, g.v1],
+                color: rgba(body, alpha),
+                params: [word_tf.rot, 0.0, 0.0, 0.0],
+            });
+        }
     }
 }
 
-fn paint_glow(
-    quads: &mut Vec<QuadInstance>,
-    atlas: &mut GlyphAtlas,
-    placement: &Placement,
-    ctx: &PaintCtx<'_>,
-    word_tf: Transform2D,
-    glow: f64,
-    blur: f64,
-) {
-    if glow <= 0.02 {
-        return;
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn song(input: &str) -> LyricSong {
+        crate::lyrics::build_song_from_lrc(input, 5000).unwrap()
     }
-    let split = ctx.timing.hints.reveal == Reveal::Normal
-        && !placement.cjk
-        && placement.glyphs.len() > 1;
-    let spread = (1.08 * blur) as f32;
-    if !split {
-        let alpha = (glow * 0.55 * ctx.glow_amount) as f32;
-        if alpha > 0.002 {
-            glow::emit_word_quads(
-                quads,
-                atlas,
-                &placement.text,
-                ctx.font_px,
-                ctx.style,
-                word_tf.scale(spread),
-                ctx.scale_factor,
-                rgba(ctx.theme.accent, alpha),
+
+    #[test]
+    fn cadenza_wrapping_keeps_clusters_and_absolute_syllable_times() {
+        let row = song(
+            r#"{"lines":[{"t":0,"d":4000,"x":"éBCDEFGHIJKLMN","w":[
+            {"t":0,"d":4000,"x":"éBCDEFGHIJKLMN","syllables":[
+              {"t":0,"d":200,"x":"éB"},{"t":200,"d":3600,"x":"CDEFGHIJKLM"},{"t":3800,"d":200,"x":"N"}]}]}]}"#,
+        );
+        let mut atlas = GlyphAtlas::for_migrated_styles();
+        let line = &row.source.lines[0];
+        let times = &row.source_timing[0].syllables;
+        let layout = build_layout(
+            line,
+            times,
+            320.,
+            640.,
+            2.,
+            AnimationIntensity::Normal,
+            WIDTH_RATIO,
+            FontStyleKind::SansBold,
+            &mut atlas,
+        );
+        assert_eq!(graphemes("e\u{301}👩‍👩‍👧‍👦!").len(), 3);
+        assert_eq!(layout.font_px, font_px(320., 14, 1, 2.));
+        assert!(layout.placements.len() > 1);
+        let found: Vec<_> = layout
+            .placements
+            .iter()
+            .flat_map(|p| &p.glyphs)
+            .map(|g| (g.start, g.end))
+            .collect();
+        assert_eq!(found, times[0]);
+        assert_eq!(found.len(), 14);
+        assert_eq!(found[0], (0., 0.1));
+        assert_eq!(found[13], (3.8, 4.));
+        let first = &layout.placements[0].glyphs[0].shape;
+        let composed = atlas.classic_word("é", text_style(FontStyleKind::SansBold));
+        assert!((first.width - composed.width).abs() < EM * 0.05);
+    }
+
+    #[test]
+    fn cadenza_hero_uses_measured_ascent_and_local_scale() {
+        let row = song(r#"{"lines":[{"t":0,"d":4000,"x":"H","w":[{"t":0,"d":4000,"x":"H"}]}]}"#);
+        let mut atlas = GlyphAtlas::for_migrated_styles();
+        let mut cache = CadenzaCache::default();
+        let mut quads = Vec::new();
+        let options = MotionOptions {
+            motion: 0.,
+            ..Default::default()
+        };
+        for factor in [1., 2.] {
+            cache.build_frame(
+                &row,
+                2.,
+                1. / 60.,
+                true,
+                0.,
+                options,
+                960. * factor,
+                540. * factor,
+                &mut atlas,
+                &mut quads,
             );
+            let px = font_px(960., 1, 1, 1.);
+            let height = px * 1.01 * 1.46 * 0.95;
+            let scale = 1.01 * 1.46 * 1.3;
+            // 1.36 * height + 16 exceeds the top limit (1.6 * 102).
+            // The first valid hero position is three 13px steps down the 0.8 ellipse.
+            let y = 3. * 13. * 0.8;
+            assert!((cache.entries[0].1.placements[0].y - y).abs() < 0.001);
+            let pivot = 540. * 0.42 + (2.0_f32 * 2.3).sin() * 3. + y as f32 - height * 0.42;
+            let shape = atlas.classic_word("H", text_style(FontStyleKind::SansBold));
+            let g = atlas.classic_glyph(shape.glyphs[0].cache_key).unwrap();
+            let ascent = (g.top - shape.glyphs[0].y as f32) * px / EM;
+            let line_top = height * 0.42 - ascent;
+            let ink_top = line_top + px * 0.5 + shape.baseline * px / EM - ascent;
+            let body = quads.last().unwrap();
+            assert!(
+                ((body.center[1] - body.half_size[1]) / factor - (pivot + scale * ink_top)).abs()
+                    < 0.01,
+                "body={body:?}, pivot={pivot}, ink_top={ink_top}"
+            );
+            assert_eq!(quads.len(), 4);
+            for (q, opacity) in quads[..3].iter().zip([0.98, 0.92, 0.26]) {
+                assert_eq!(q.uv_rect, quads[0].uv_rect);
+                assert_ne!(q.uv_rect, body.uv_rect);
+                assert!(q.half_size[0] > body.half_size[0] + 40. * scale * factor);
+                assert!((q.color[3] - opacity).abs() < 1e-5);
+            }
         }
-        return;
     }
-    let halo_scale = (1.06 * blur) as f32;
-    for (index, glyph) in placement.glyphs.iter().enumerate() {
-        let next = placement.glyphs.get(index + 1).map(|next| next.offset);
-        let width = next.unwrap_or(placement.width as f32) - glyph.offset;
-        let intensity = char_glow(ctx.time, placement.end, glyph.start, glyph.end);
-        let alpha = (glow * intensity * 0.7 * ctx.glow_amount) as f32;
-        if alpha <= 0.002 {
-            continue;
+
+    #[test]
+    fn cadenza_pause_resume_rewind_and_atlas_rebuild() {
+        let row = song(
+            r#"{"lines":[{"t":0,"d":4000,"x":"A B","w":[
+            {"t":0,"d":2000,"x":"A"},{"t":2000,"d":2000,"x":"B"}]}]}"#,
+        );
+        let mut atlas = GlyphAtlas::for_migrated_styles();
+        let mut cache = CadenzaCache::default();
+        let mut quads = Vec::new();
+        let mut frame = |cache: &mut CadenzaCache, atlas: &mut GlyphAtlas, t, paused| {
+            cache.build_frame(
+                &row,
+                t,
+                1. / 60.,
+                paused,
+                0.,
+                MotionOptions::default(),
+                960.,
+                540.,
+                atlas,
+                &mut quads,
+            );
+            quads.clone()
+        };
+        frame(&mut cache, &mut atlas, 1.81, false);
+        frame(&mut cache, &mut atlas, 1.83, false);
+        assert!((cache.poses[1].alpha - (1.0 - (-14.0_f64 / 60.).exp())).abs() < 1e-6);
+        let paused = frame(&mut cache, &mut atlas, 1.83, true);
+        assert_eq!(cache.poses[1].alpha, 1.);
+        atlas.dirty = false;
+        let repeated = frame(&mut cache, &mut atlas, 1.83, true);
+        assert!(!atlas.dirty);
+        assert_eq!(
+            bytemuck::cast_slice::<_, u8>(&paused),
+            bytemuck::cast_slice::<_, u8>(&repeated)
+        );
+        frame(&mut cache, &mut atlas, 1.84, false);
+        assert_eq!(cache.poses[1].alpha, 1.);
+        frame(&mut cache, &mut atlas, 2.5, false);
+        frame(&mut cache, &mut atlas, 1.81, false);
+        assert_eq!(cache.poses[1].alpha, 0.);
+        atlas.clear();
+        atlas.bitmap_region(80, 20, &[0; 1600]).unwrap();
+        let rebuilt = frame(&mut cache, &mut atlas, 1.83, true);
+        assert_eq!(paused.len(), rebuilt.len());
+        assert_ne!(paused[0].uv_rect, rebuilt[0].uv_rect);
+        for (before, after) in paused.iter().zip(&rebuilt) {
+            assert_eq!(before.center, after.center);
+            assert_eq!(before.half_size, after.half_size);
+            assert_eq!(before.color, after.color);
         }
-        let x = glyph.offset + width * 0.5 - placement.width as f32 * 0.5;
-        glow::emit_word_quads(
-            quads,
-            atlas,
-            &glyph.text,
-            ctx.font_px,
-            ctx.style,
-            word_tf.translate(x, 0.0).scale(halo_scale),
-            ctx.scale_factor,
-            rgba(ctx.theme.accent, alpha),
+        assert_eq!(
+            cache.entries[0].1.placements[0].glyphs[0]
+                .shadow
+                .get()
+                .unwrap()
+                .epoch,
+            atlas.epoch
         );
     }
 }

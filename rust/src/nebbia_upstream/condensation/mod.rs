@@ -49,10 +49,19 @@ impl Droplet {
         let age = time - self.born;
         self.full = age >= GROW && age <= GROW + self.life;
         let grow = (age / GROW).clamp(0.0, 1.0).sqrt();
-        let fade = ((GROW + self.life + FADE - age) / FADE).clamp(0.0, 1.0).sqrt();
+        let fade = ((GROW + self.life + FADE - age) / FADE)
+            .clamp(0.0, 1.0)
+            .sqrt();
         let radius = self.radius * scale * grow as f32 * fade as f32;
         let width = if radius < 0.5 { 0.0 } else { radius * 8.0 };
-        [self.x, self.y, width, width * self.stretch, width / 100.0, 1.0]
+        [
+            self.x,
+            self.y,
+            width,
+            width * self.stretch,
+            width / 100.0,
+            1.0,
+        ]
     }
 }
 
@@ -97,7 +106,8 @@ impl Condensation {
         self.wet_at = f64::NEG_INFINITY;
         self.grid = size.map(|side| (side / CELL).ceil() as usize + 1);
         self.cells.clear();
-        self.cells.resize_with(self.grid[0] * self.grid[1], Vec::new);
+        self.cells
+            .resize_with(self.grid[0] * self.grid[1], Vec::new);
         let count = (size[0] * size[1] / AREA * MAX_DENSITY).round() as usize;
         self.droplets.clear();
         self.sprites.resize(count, [0.0; 6]);
@@ -132,7 +142,8 @@ impl Condensation {
                         let drop = &mut self.droplets[*index];
                         if *index >= self.count
                             || drop.born > time + 1.0
-                            || distance(drop.x, drop.y, segment) >= width * 0.5 + pad + drop.radius * size
+                            || distance(drop.x, drop.y, segment)
+                                >= width * 0.5 + pad + drop.radius * size
                         {
                             continue;
                         }
@@ -190,8 +201,8 @@ impl Condensation {
         let dt = f64::from(elapsed.clamp(0.0, 0.1));
         self.time += dt;
         self.since_update += dt;
-        let count =
-            ((self.droplets.len() as f32 * settings[0] / MAX_DENSITY).round() as usize).min(self.droplets.len());
+        let count = ((self.droplets.len() as f32 * settings[0] / MAX_DENSITY).round() as usize)
+            .min(self.droplets.len());
         let mut changed = std::mem::take(&mut self.dirty) || resized || count != self.count;
         if !changed && self.since_update < 0.05 {
             return None;
@@ -204,7 +215,11 @@ impl Condensation {
         }
         self.count = count;
         changed |= self.update_sprites(self.time);
-        if changed { Some(&self.sprites[..self.count]) } else { None }
+        if changed {
+            Some(&self.sprites[..self.count])
+        } else {
+            None
+        }
     }
 
     pub fn invalidate(&mut self) {

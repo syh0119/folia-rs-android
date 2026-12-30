@@ -50,7 +50,9 @@ class FoliaStageInstrumentation : Instrumentation() {
             }
             check(NativeBridge.nativeModeId("unknown") == -1)
             val ids = names.associateWith { NativeBridge.nativeModeId(it) }
-            check(ids.size == names.size && ids.values.toSet() == (0 until names.size).toSet()) { "Bad mode registry: $ids" }
+            names.forEachIndexed { id, name ->
+                check(ids[name] == id) { "Expected $name at ID $id, got $ids" }
+            }
             for (fallback in fallbackNames) {
                 check(NativeBridge.nativeModeId(fallback) == -1) { "Unported style must not be native: $fallback" }
                 ui { check(!stage.select("""{"nativeRust":true,"mode":"$fallback"}""")) { "Expected WebView fallback: $fallback" } }
@@ -75,11 +77,42 @@ class FoliaStageInstrumentation : Instrumentation() {
                 check(!stage.select("""{"nativeRust":true,"mode":"sonnet"}"""))
                 check(!stage.active)
             }
-            result.putString("stream", "\nFolia Vulkan PASS: ${names.size} native styles x 2 orientations x 2 positions (+${fallbackNames.size} WebView fallbacks)\n")
+            checkInstrumentalClock(ids.getValue("lumiere"), ids.getValue("tune"))
+            result.putString("stream", "\nFolia Vulkan PASS: ${names.size} native styles x 2 orientations x 2 positions (+${fallbackNames.size} WebView fallbacks), Tune instrumental clock\n")
             finish(Activity.RESULT_OK, result)
         } catch (error: Throwable) {
             result.putString("stream", "\nFAIL: " + error.stackTraceToString() + "\n")
             finish(Activity.RESULT_CANCELED, result)
+        }
+    }
+
+    // Both test surfaces have been released. No frame or sync command can
+    // conceal a stale clock snapshot published by SetMode or SetLyrics.
+    private fun checkInstrumentalClock(lumiere: Int, tune: Int) {
+        fun awaitStats(id: Int, time: Float, duration: Float, paused: Float) {
+            val deadline = SystemClock.uptimeMillis() + 5000
+            while (SystemClock.uptimeMillis() < deadline) {
+                val s = NativeBridge.nativePollStats()
+                if (s[4].toInt() == id && kotlin.math.abs(s[2] - time) < 0.001f &&
+                    s[3] == duration && s[5] == paused) return
+                SystemClock.sleep(8)
+            }
+            error("Unexpected instrumental stats: " + NativeBridge.nativePollStats().contentToString())
+        }
+        val empty = """{"lines":[]}"""
+        try {
+            for (modeFirst in listOf(false, true)) {
+                NativeBridge.nativeSetMode(lumiere)
+                NativeBridge.nativeSetLiveLrc("", "", empty, 0L, 0L, false, "")
+                awaitStats(lumiere, 0f, 0f, 1f)
+                if (modeFirst) NativeBridge.nativeSetMode(tune)
+                NativeBridge.nativeSetLiveLrc("", "", empty, 8160L, 25000L, true, "")
+                if (!modeFirst) NativeBridge.nativeSetMode(tune)
+                awaitStats(tune, 8.16f, 25f, 0f)
+            }
+        } finally {
+            NativeBridge.nativeSetLiveLrc("", "", empty, 0L, 0L, false, "")
+            NativeBridge.nativeSetMode(lumiere)
         }
     }
 
@@ -184,10 +217,13 @@ class FoliaStageInstrumentation : Instrumentation() {
     }
 
     private companion object {
-        val names = listOf("sonnet", "lumiere", "classic", "nebbia", "still", "partita", "tilt", "cadenza", "claddagh", "monet", "tempera", "hanabi", "machi", "metaphor", "cappella")
+        val names = listOf(
+            "sonnet", "lumiere", "classic", "nebbia", "still",
+            "partita", "tilt", "cadenza", "claddagh", "monet",
+            "tempera", "hanabi", "machi", "metaphor", "cappella",
+            "fume", "pendolo", "miro", "diorama", "tune",
+        )
         val fallbackNames = listOf(
-            "fume",
-            "pendolo", "diorama",
             "huajian", "cinerama", "wavelight", "stardrift",
         )
         const val lyrics = """{"title":"蓝色车站","artist":"夜航","wordTimed":true,"lines":[

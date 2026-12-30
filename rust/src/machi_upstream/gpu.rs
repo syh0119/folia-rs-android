@@ -102,12 +102,8 @@ impl Default for BatchUniformData {
     }
 }
 
-#[repr(C)]
-#[derive(Clone, Copy, Pod, Zeroable)]
-struct BatchUniformSlot {
-    data: BatchUniformData,
-    _align: [f32; 4], // 240 + 16 = 256 bytes
-}
+// Dynamic offsets index the packed slice uploaded by write_buffer.
+const _: () = assert!(std::mem::size_of::<BatchUniformData>() == BATCH_ALIGN);
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -146,6 +142,7 @@ struct PostUniformSlot {
     data: PostUniformData,
     _align: [f32; 24], // 416 + 96 = 512 bytes
 }
+const _: () = assert!(std::mem::size_of::<PostUniformSlot>() == POST_ALIGN);
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -184,6 +181,15 @@ pub enum TextureSlot {
 
 impl TextureSlot {
     pub const COUNT: usize = 10;
+
+    fn format(self) -> wgpu::TextureFormat {
+        // Match the Three.js CanvasTexture color space. LED/hologram and
+        // procedural light maps carry scalar masks and must remain linear.
+        match self {
+            Self::SignAtlas | Self::LyricScreen | Self::Pylon => wgpu::TextureFormat::Rgba8UnormSrgb,
+            _ => wgpu::TextureFormat::Rgba8Unorm,
+        }
+    }
 }
 
 pub struct DrawCall {
@@ -222,6 +228,8 @@ pub struct MachiFramePlan {
     pub instanced_draws: Vec<InstancedDrawCall>,
     pub wet_draws: Vec<DrawCall>,
     pub glow_draws: Vec<DrawCall>,
+    // The glass reflection uses a luminous stand-in; it must not obscure the actual bar.
+    pub reflection_window: Option<usize>,
     pub glass_draws: Vec<DrawCall>,
     pub textured_opaque: Vec<DrawCall>,
     pub textured_add: Vec<DrawCall>,
@@ -475,6 +483,7 @@ fn make_rgba_tex(
     w: u32,
     h: u32,
     data: &[u8],
+    format: wgpu::TextureFormat,
     label: &str,
 ) -> (wgpu::Texture, wgpu::TextureView) {
     let tex = device.create_texture(&wgpu::TextureDescriptor {
@@ -487,7 +496,7 @@ fn make_rgba_tex(
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::Rgba8Unorm,
+        format,
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
     });
@@ -1088,6 +1097,7 @@ impl MachiGpu {
             2,
             2,
             &[0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255],
+            TextureSlot::White.format(),
             "machi_dummy_refl",
         );
         let (dummy_black, dummy_black_view) = make_rgba_tex(
@@ -1096,6 +1106,7 @@ impl MachiGpu {
             2,
             2,
             &[0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255],
+            TextureSlot::White.format(),
             "machi_dummy_blk",
         );
 
@@ -1139,21 +1150,22 @@ impl MachiGpu {
         let pool_wedge = generate_light_pool_texture(true);
         let spill_round = generate_spill_strip_texture(true);
         let spill_rect = generate_spill_strip_texture(false);
-        let slot_defs: [(u32, u32, &[u8], &str); TextureSlot::COUNT] = [
-            (2, 2, &[255u8; 16], "machi_white"),
-            (2, 2, &[255u8; 16], "machi_sign_atlas"),
-            (2, 2, &[0u8; 16], "machi_lyric_screen"),
-            (2, 2, &[0u8; 16], "machi_led_ticker"),
-            (2, 2, &[0u8; 16], "machi_hologram"),
-            (2, 2, &[0u8; 16], "machi_pylon"),
-            (pool_rad.width, pool_rad.height, &pool_rad.data, "machi_pool_rad"),
-            (pool_wedge.width, pool_wedge.height, &pool_wedge.data, "machi_pool_wedge"),
-            (spill_round.width, spill_round.height, &spill_round.data, "machi_spill_rnd"),
-            (spill_rect.width, spill_rect.height, &spill_rect.data, "machi_spill_rect"),
+        let slot_defs: [(TextureSlot, u32, u32, &[u8], &str); TextureSlot::COUNT] = [
+            (TextureSlot::White, 2, 2, &[255u8; 16], "machi_white"),
+            (TextureSlot::SignAtlas, 2, 2, &[255u8; 16], "machi_sign_atlas"),
+            (TextureSlot::LyricScreen, 2, 2, &[0u8; 16], "machi_lyric_screen"),
+            (TextureSlot::LedTicker, 2, 2, &[0u8; 16], "machi_led_ticker"),
+            (TextureSlot::Hologram, 2, 2, &[0u8; 16], "machi_hologram"),
+            (TextureSlot::Pylon, 2, 2, &[0u8; 16], "machi_pylon"),
+            (TextureSlot::PoolRad, pool_rad.width, pool_rad.height, &pool_rad.data, "machi_pool_rad"),
+            (TextureSlot::PoolWedge, pool_wedge.width, pool_wedge.height, &pool_wedge.data, "machi_pool_wedge"),
+            (TextureSlot::SpillRound, spill_round.width, spill_round.height, &spill_round.data, "machi_spill_rnd"),
+            (TextureSlot::SpillRect, spill_rect.width, spill_rect.height, &spill_rect.data, "machi_spill_rect"),
         ];
         let mut tex_slots = Vec::with_capacity(TextureSlot::COUNT);
-        for (tw, th, bytes, label) in slot_defs {
-            let (tex, view) = make_rgba_tex(device, queue, tw, th, bytes, label);
+        for (slot, tw, th, bytes, label) in slot_defs {
+            debug_assert_eq!(slot as usize, tex_slots.len());
+            let (tex, view) = make_rgba_tex(device, queue, tw, th, bytes, slot.format(), label);
             tex_slots.push((tex, view, tw, th));
         }
 
@@ -1373,7 +1385,7 @@ impl MachiGpu {
         let (_, _, tw, th) = self.tex_slots[idx];
         if tw != canvas.width || th != canvas.height {
             let (tex, view) =
-                make_rgba_tex(device, queue, canvas.width, canvas.height, &canvas.data, label);
+                make_rgba_tex(device, queue, canvas.width, canvas.height, &canvas.data, slot.format(), label);
             self.tex_slots[idx] = (tex, view, canvas.width, canvas.height);
             self.batch_bgs = Self::build_batch_bgs(
                 device,
@@ -1456,10 +1468,11 @@ impl MachiGpu {
                 let mut cg = GeometryBuilder::new();
                 crate::machi_upstream::geom3d::push_cylinder(
                     &mut cg,
+                    // +Y is the lamp apex. The open, wide end faces the ground.
+                    0.0,
                     c.radius,
-                    0.02,
                     height,
-                    18,
+                    20,
                     true,
                     0.0,
                     std::f32::consts::TAU,
@@ -1618,13 +1631,10 @@ impl MachiGpu {
         }
 
         // Pack all batch uniforms across the frame into slots
-        let mut batch_slots = Vec::<BatchUniformSlot>::with_capacity(256);
-        let push_slot = |slots: &mut Vec<BatchUniformSlot>, b: BatchUniformData| -> u32 {
+        let mut batch_slots = Vec::<BatchUniformData>::with_capacity(256);
+        let push_slot = |slots: &mut Vec<BatchUniformData>, b: BatchUniformData| -> u32 {
             let off = (slots.len() * BATCH_ALIGN) as u32;
-            slots.push(BatchUniformSlot {
-                data: b,
-                _align: [0.0; 4],
-            });
+            slots.push(b);
             off
         };
 
@@ -2036,7 +2046,7 @@ impl MachiGpu {
 
             rp.set_pipeline(&self.glow_pipe);
             for (i, d) in plan.glow_draws.iter().enumerate() {
-                if d.slice.index_count == 0 {
+                if plan.reflection_window == Some(i) || d.slice.index_count == 0 {
                     continue;
                 }
                 rp.set_bind_group(1, &self.batch_bgs[TextureSlot::White as usize], &[glow_offs[i]]);
@@ -2542,7 +2552,7 @@ impl MachiGpu {
 
 pub fn textured_face_mode(kind: TexturedKind) -> f32 {
     match kind {
-        TexturedKind::SignAtlas => 0.0,
+        TexturedKind::SignAtlas | TexturedKind::KowloonSign(_) => 0.0,
         TexturedKind::SignAtlasAdditive => 1.0,
         TexturedKind::StationPylon => 2.0,
         TexturedKind::StationVacancy => 3.0,

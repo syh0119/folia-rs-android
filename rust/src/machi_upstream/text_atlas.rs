@@ -4,7 +4,7 @@
 
 use crate::fonts::{ATLAS_SIZE, FontStyleKind, GlyphAtlas};
 use crate::lyrics::{LyricSong, LyricLine};
-use crate::machi_upstream::palette::{BoardTarget, MachiPalette, SeedRng, format_ticker_text};
+use crate::machi_upstream::palette::{BoardTarget, MachiPalette, ResolvedScene, format_ticker_text};
 
 #[derive(Clone)]
 pub struct RgbaCanvas {
@@ -603,8 +603,8 @@ pub fn build_lyric_screen_canvas(
     pal: &MachiPalette,
     aspect: f32,
 ) -> (RgbaCanvas, ScreenLayout) {
-    let w = 1024u32;
-    let h_half = ((w as f32 / aspect.max(0.5)).round() as u32).clamp(160, 512);
+    let w = 1280u32;
+    let h_half = ((w as f32 / aspect.max(0.5)).round() as u32).max(1);
     let mut canvas = RgbaCanvas::new(w, h_half * 2);
     canvas.clear([0, 0, 0, 0]);
 
@@ -1099,7 +1099,7 @@ pub fn generate_spill_strip_texture(round: bool) -> RgbaCanvas {
 // ============================================================================
 
 /// Subrect in normalized `[u0, v0, u1, v1]` inside the 2048x1024 sign atlas.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct SignUvRects {
     pub fascia: [f32; 4],
     pub pylon: [f32; 4],
@@ -1115,11 +1115,10 @@ pub struct SignUvRects {
     pub motel_name: [f32; 4],
     pub motel_vac_no: [f32; 4],
     pub motel_vac_yes: [f32; 4],
-    pub kowloon_bar: [f32; 4],
-    pub kowloon_boards: [[f32; 4]; 11],
+    pub kowloon: [super::scene_kowloon::signs::Panel; 11],
 }
 
-fn px_rect_to_uv(x: u32, y: u32, w: u32, h: u32, aw: f32, ah: f32) -> [f32; 4] {
+pub(super) fn px_rect_to_uv(x: u32, y: u32, w: u32, h: u32, aw: f32, ah: f32) -> [f32; 4] {
     [
         x as f32 / aw,
         y as f32 / ah,
@@ -1133,7 +1132,12 @@ pub fn build_sign_atlas(
     style: FontStyleKind,
     pal: &MachiPalette,
     song: &LyricSong,
+    scene: ResolvedScene,
+    seed: &str,
 ) -> (RgbaCanvas, SignUvRects) {
+    if scene == ResolvedScene::Kowloon {
+        return super::scene_kowloon::signs::build(atlas, style, pal, song, seed);
+    }
     let aw = 2048u32;
     let ah = 1024u32;
     let mut canvas = RgbaCanvas::new(aw, ah);
@@ -1349,93 +1353,6 @@ pub fn build_sign_atlas(
     let motel_vac_no = px_rect_to_uv(616, 224, 320, 88, aw as f32, ah as f32);
     let motel_vac_yes = px_rect_to_uv(616, 320, 320, 88, aw as f32, ah as f32);
 
-    // 9. Kowloon Bar Main Sign (1008, 224, 720, 96)
-    canvas.fill_rect(1008.0, 224.0, 720.0, 96.0, [19, 15, 25, 255]);
-    // Cocktail glass icon on left
-    let gx = 1008.0 + 54.0;
-    let gy = 224.0 + 48.0;
-    canvas.draw_line(gx - 28.0, gy - 26.0, gx + 28.0, gy - 26.0, 4.5, [63, 232, 255, 255]);
-    canvas.draw_line(gx - 28.0, gy - 26.0, gx, gy + 4.0, 4.5, [63, 232, 255, 255]);
-    canvas.draw_line(gx + 28.0, gy - 26.0, gx, gy + 4.0, 4.5, [63, 232, 255, 255]);
-    canvas.draw_line(gx, gy + 4.0, gx, gy + 28.0, 4.5, [63, 232, 255, 255]);
-    canvas.draw_line(gx - 15.0, gy + 28.0, gx + 15.0, gy + 28.0, 4.5, [63, 232, 255, 255]);
-    canvas.draw_neon_text_centered(atlas, style, &title, 1008.0 + 360.0, 224.0 + 52.0, 52.0, 440.0, neon_u8);
-    canvas.draw_neon_text_centered(atlas, FontStyleKind::SansBold, "酒吧", 1008.0 + 662.0, 224.0 + 50.0, 34.0, 88.0, [255, 79, 176]);
-    let kowloon_bar = px_rect_to_uv(1008, 224, 720, 96, aw as f32, ah as f32);
-
-    // 10. Kowloon Hanging / Shop / Billboard Signs (11 entries in bottom half y=480..1024)
-    let mut kowloon_boards = [[0.0f32; 4]; 11];
-    let mut rng = SeedRng::from_str(&format!("kowloon:signs:{song_title}"));
-    let k_texts = [
-        song_artist,
-        "九龍城寨",
-        "大牌檔",
-        "義體診所",
-        "夜總會",
-        "麻雀館",
-        "跌打",
-        "大押",
-        "冰室",
-        "魚蛋粉",
-        "卡拉OK",
-    ];
-    let k_pal: [([u8; 3], [u8; 3], bool); 6] = [
-        ([19, 15, 25], [255, 79, 176], true),
-        ([19, 15, 25], [63, 232, 255], true),
-        ([19, 15, 25], [255, 181, 71], true),
-        ([244, 239, 226], [200, 40, 44], false),
-        ([255, 210, 63], [28, 28, 28], false),
-        ([31, 111, 209], [255, 255, 255], false),
-    ];
-    for i in 0..11 {
-        let bx = (i % 6) as u32 * 340;
-        let by = 480 + (i / 6) as u32 * 260;
-        let bw = 324u32;
-        let bh = 240u32;
-        let (bg, fg, is_neon) = if i == 1 {
-            ([19, 15, 25], [255, 74, 90], true)
-        } else if i == 2 {
-            ([243, 234, 214], [198, 40, 44], false)
-        } else {
-            k_pal[((rng.next_f32() * 6.0) as usize).min(5)]
-        };
-        canvas.fill_rect(bx as f32, by as f32, bw as f32, bh as f32, [bg[0], bg[1], bg[2], 255]);
-        canvas.stroke_round_rect(
-            bx as f32 + 12.0,
-            by as f32 + 12.0,
-            bw as f32 - 24.0,
-            bh as f32 - 24.0,
-            10.0,
-            5.0,
-            [fg[0], fg[1], fg[2], 200],
-        );
-        let label = if k_texts[i].is_empty() { "龍城" } else { k_texts[i] };
-        if is_neon {
-            canvas.draw_neon_text_centered(
-                atlas,
-                style,
-                label,
-                bx as f32 + bw as f32 * 0.5,
-                by as f32 + bh as f32 * 0.52,
-                56.0,
-                bw as f32 * 0.78,
-                fg,
-            );
-        } else {
-            canvas.draw_text_centered(
-                atlas,
-                style,
-                label,
-                bx as f32 + bw as f32 * 0.5,
-                by as f32 + bh as f32 * 0.52,
-                56.0,
-                bw as f32 * 0.78,
-                [fg[0], fg[1], fg[2], 255],
-            );
-        }
-        kowloon_boards[i] = px_rect_to_uv(bx, by, bw, bh, aw as f32, ah as f32);
-    }
-
     let rects = SignUvRects {
         fascia,
         pylon,
@@ -1451,8 +1368,7 @@ pub fn build_sign_atlas(
         motel_name,
         motel_vac_no,
         motel_vac_yes,
-        kowloon_bar,
-        kowloon_boards,
+        ..Default::default()
     };
     (canvas, rects)
 }

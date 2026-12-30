@@ -22,14 +22,20 @@ pub fn field(width: f32, height: f32, known: u64, read: impl FnOnce(&[Drop])) ->
     if key == known {
         return key;
     }
-    let mut held = FIELD_DROPS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut held = FIELD_DROPS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     if held.0 != key {
         held.1.clear();
         let mut rnd = Rng(4242);
         let count = (width * height / 2200.0 * FIELD).round() as usize;
         for _ in 0..count {
             let big = rnd.unit() < 0.12;
-            let w = if big { 40.0 + rnd.unit() * 34.0 } else { 14.0 + rnd.unit().powf(1.4) * 22.0 };
+            let w = if big {
+                40.0 + rnd.unit() * 34.0
+            } else {
+                14.0 + rnd.unit().powf(1.4) * 22.0
+            };
             let sp = rnd.unit() * 0.25;
             let x = rnd.unit() * width;
             let y = height * (1.0 - rnd.unit().powf(1.25));
@@ -222,11 +228,18 @@ impl MotionField {
                 let trail = &mut self.trails[fall.trail];
                 y = fall.y0
                     + fall.length
-                        * (progress - (progress * std::f32::consts::PI * 6.0).sin() / (std::f32::consts::PI * 6.0));
-                x = trail.x + (y * 0.07 + trail.seed).sin() * 1.4 + (y * 0.021 + trail.seed * 2.0).sin() * 2.2
+                        * (progress
+                            - (progress * std::f32::consts::PI * 6.0).sin()
+                                / (std::f32::consts::PI * 6.0));
+                x = trail.x
+                    + (y * 0.07 + trail.seed).sin() * 1.4
+                    + (y * 0.021 + trail.seed * 2.0).sin() * 2.2
                     - (y - trail.y0) * 0.6 * bus;
-                stretch =
-                    if progress < 1.0 { 0.4 * (1.0 - (progress * std::f32::consts::PI * 6.0).cos()) } else { 0.0 };
+                stretch = if progress < 1.0 {
+                    0.4 * (1.0 - (progress * std::f32::consts::PI * 6.0).cos())
+                } else {
+                    0.0
+                };
                 trail.y1 = y;
                 if progress >= 1.0 {
                     trail.end = Some(motion.clock);
@@ -271,7 +284,11 @@ impl MotionField {
             if self.random.unit() >= 0.5 * amount * share * (width - 24.0) / 45.0 {
                 continue;
             }
-            if let Some(smear) = part.smear.take().and_then(|index| self.smears.get_mut(index)) {
+            if let Some(smear) = part
+                .smear
+                .take()
+                .and_then(|index| self.smears.get_mut(index))
+            {
                 smear.end.get_or_insert(time);
             }
             let trail = Trail {
@@ -355,8 +372,9 @@ impl MotionField {
             if !smear.active {
                 continue;
             }
-            let alpha =
-                smear.end.map_or(1.0, |end| 1.0 - super::smooth((time - end - 8.0) / (f64::from(refog) * 2.5)) as f32);
+            let alpha = smear.end.map_or(1.0, |end| {
+                1.0 - super::smooth((time - end - 8.0) / (f64::from(refog) * 2.5)) as f32
+            });
             if alpha <= 0.002 {
                 smear.active = false;
                 self.free_smears.push(index);
@@ -378,9 +396,9 @@ impl MotionField {
             if !trail.active {
                 continue;
             }
-            let alpha = trail
-                .end
-                .map_or(1.0, |end| 1.0 - super::smooth((time - end - f64::from(hold)) / f64::from(refog)) as f32);
+            let alpha = trail.end.map_or(1.0, |end| {
+                1.0 - super::smooth((time - end - f64::from(hold)) / f64::from(refog)) as f32
+            });
             if alpha <= 0.002 {
                 trail.active = false;
                 self.free_trails.push(index);
@@ -401,14 +419,28 @@ impl MotionField {
                     * 0.18
                     * (0.72 + 0.28 * along)
                     * (0.85 + 0.3 * (0.5 + 0.5 * (y * 0.19 + trail.seed * 3.0).sin()));
-                self.fog.push([trail.x + wobble(y), y, trail.x + wobble(end), end, width, alpha * 0.95]);
+                self.fog.push([
+                    trail.x + wobble(y),
+                    y,
+                    trail.x + wobble(end),
+                    end,
+                    width,
+                    alpha * 0.95,
+                ]);
                 y += 4.0;
             }
             let mut y = trail.y0 + 10.0 + trail.seed % 9.0;
             while y < trail.y1 - trail.width * 0.25 {
                 let radius = trail.width * (0.03 + 0.03 * ((y + trail.seed) * 0.37).fract());
                 if radius >= 0.5 {
-                    self.drops.push([trail.x + wobble(y), y, radius * 8.0, radius * 8.0, radius * 0.08, alpha]);
+                    self.drops.push([
+                        trail.x + wobble(y),
+                        y,
+                        radius * 8.0,
+                        radius * 8.0,
+                        radius * 0.08,
+                        alpha,
+                    ]);
                 }
                 y += 16.0 + (y * 7.0 + trail.seed * 13.0) % 13.0;
             }

@@ -1,12 +1,5 @@
-// Full verbatim port of official Folia `createSonnetPixiRuntime-DBqav3vF.js` + `sonnetDebug-BpY2OW5X.js`:
-//   - `mt` (`bgMG` 8 variants)
-//   - `ut` (`geo` 14+ variants + editorial grid)
-//   - `Yt` (`fixedGeo` 8 counter-rotating variants with 45-deg hatched blocks)
-//   - `Pt` (`decor` parallax floating particle icons: 4-pt stars, flowers, bullseyes, hexagons, crosses, chevrons)
-//   - `xt` (word background geometric shapes: split-arches, orbit-crosshair, orb-hatch, frames, music-steps, bent-lines)
-//   - `he` (all 4 dynamic segment frame decors: solid+L, solid+4-petal dots, solid+double-L+mid-diamonds, dashed+triangles)
-//   - `Et` (main + 2 secondary bezier light trails + glowing white-core orbs + slash blade + burst particles)
-//   - `Xt` (screen corner editorial frame)
+//! Sonnet motion graphics. Geometry is expressed in shot-local pixels,
+//! with the screen overlay and the paragraph backdrop in viewport space.
 
 use std::f32::consts::{FRAC_1_SQRT_2, PI, TAU};
 
@@ -40,6 +33,12 @@ impl Transform2D {
         Self { origin_x: 0.0, origin_y: 0.0, pivot_x: 0.0, pivot_y: 0.0, scale: 1.0, rot: 0.0 }
     }
 
+    // A child rotates around the shot origin, not around the tracking pivot.
+    fn child(&self, x: f32, y: f32, rotation: f32, scale: f32) -> Self {
+        let (origin_x, origin_y) = self.apply(x, y);
+        Self { origin_x, origin_y, pivot_x: 0., pivot_y: 0., rot: self.rot + rotation, scale: self.scale * scale }
+    }
+
     #[inline]
     pub fn apply(&self, x: f32, y: f32) -> (f32, f32) {
         let dx = (x - self.pivot_x) * self.scale;
@@ -47,6 +46,42 @@ impl Transform2D {
         let (cs, sn) = (self.rot.cos(), self.rot.sin());
         (self.origin_x + dx * cs - dy * sn, self.origin_y + dx * sn + dy * cs)
     }
+}
+
+fn mix_seed(seed: u32, salt: u32) -> u32 {
+    (seed ^ salt).wrapping_mul(2654435761)
+}
+
+fn jitter(seed: u32, i: u32, salt: u32) -> f32 {
+    mix_seed(seed.wrapping_add((i + 1) * 97), salt) as f32 / 4294967296.
+}
+
+// sonnetAnimatedGraphics.ts uses independent stroke/fill indices.
+fn stagger(progress: f32, index: u32, fill: bool) -> f32 {
+    let slot = (index as f64 * 0.6180339887498949).fract() as f32;
+    let rand = index.wrapping_mul(2654435761) as f32 / 4294967296.;
+    let delay = slot * if fill { 0.45 } else { 0.5 };
+    let span = if fill { 0.4 + rand * 0.25 } else { 0.32 + rand * 0.26 };
+    clamp01((progress - delay) / span.min(1. - delay))
+}
+
+fn stroke(progress: f32, index: u32) -> f32 {
+    1. - (1. - stagger(progress, index, false)).powi(3)
+}
+
+fn fill_alpha(progress: f32, index: u32) -> f32 {
+    1. - (1. - (stagger(progress, index, true) * 2.).min(1.)).powi(3)
+}
+
+fn triangle(out: &mut Vec<PrimInstance>, xf: &Transform2D, x: f32, top: f32, base: f32, half_width: f32, color: [f32; 3], alpha: f32) {
+    let (cx, cy) = xf.apply(x, (top + base) * 0.5);
+    out.push(PrimInstance {
+        center: [cx, cy],
+        half_size: [half_width * xf.scale, (base - top) * 0.5 * xf.scale],
+        uv_rect: [0.; 4],
+        color: [color[0], color[1], color[2], alpha],
+        params: [xf.rot, 6., 0., 0.],
+    });
 }
 
 pub fn push_line(
@@ -326,7 +361,7 @@ pub fn emit_bg_mg_layer(
     let hh = height * 0.5;
     let mx = width * 0.05;
     let my = height * 0.05;
-    let variant = (seed.wrapping_mul(2654435769) >> 16) % 8;
+    let variant = mix_seed(seed, 0x9e3779b9) % 8;
 
     match variant {
         0 => {
@@ -488,13 +523,12 @@ pub fn emit_fixed_geo_layer(
     primary: [f32; 3],
     secondary: [f32; 3],
 ) {
-    let mut fxf = *xf;
-    fxf.rot = 0.0; // Official counter-rotation cancels container rotation
+    let fxf = xf.child(0., 0., -xf.rot, 1.);
     let fade = 0.28 + 0.72 * clamp01(progress * 1.6);
     let n = radius;
     let accent = if seed % 2 == 0 { secondary } else { primary };
     let sign = if seed % 2 == 0 { 1.0f32 } else { -1.0 };
-    let variant = (seed.wrapping_mul(2246822507) >> 16) % 8;
+    let variant = mix_seed(seed, 0x85ebca6b) % 8;
 
     match variant {
         0 => {
@@ -540,15 +574,26 @@ pub fn emit_fixed_geo_layer(
             let c = n * 0.07;
             let lx = -n * 0.30 * sign;
             let ly = -n * 0.24;
-            push_rect_fill(out, &fxf, lx + s * 0.5 * sign, ly + c * 0.5, s, c, 0.0, accent, 0.36 * fade);
-            push_rect_fill(out, &fxf, lx + c * 0.5 * sign, ly + s * 0.5, c, s, 0.0, accent, 0.36 * fade);
-            push_rect_stroke(out, &fxf, 0.0, 0.0, n * 0.26, n * 0.26, 0.0, 2.0, primary, 0.46 * fade);
+            let x1 = lx - if sign < 0. { s } else { 0. };
+            let x2 = -lx - if sign > 0. { s } else { 0. };
+            for (i, (x, y, rw, rh, color, a)) in [
+                (x1, ly, s, c, accent, 0.7), (x1, ly, c, s, accent, 0.7),
+                (x2, -ly - c, s, c, primary, 0.55), (x2 + s - c, -ly - s, c, s, primary, 0.55),
+            ].into_iter().enumerate() {
+                let rw = rw * (1. - (1. - stagger(progress, i as u32, true)).powi(3));
+                push_rect_fill(out, &fxf, x + rw * 0.5, y + rh * 0.5, rw, rh, 0., color,
+                    a * fill_alpha(progress, i as u32));
+            }
+            push_rect_stroke(out, &fxf, 0.0, 0.0, n * 0.26, n * 0.26, 0.0, 2.0, primary, 0.6 * stroke(progress, 0));
             push_hatch_rect(out, &fxf, -n * 0.09 * sign, n * 0.02, n * 0.16, n * 0.10, 6.0, primary, 0.22 * fade);
         }
         6 => {
             // twin-wedges
+            triangle(out, &fxf, -n * 0.14 * sign, -n * 0.3, n * 0.02, n * 0.24, accent, 0.6 * fill_alpha(progress, 0));
             let cx = n * 0.16 * sign;
             push_polygon_stroke(out, &fxf, &[(cx, n * 0.30), (cx + n * 0.24, -n * 0.02), (cx - n * 0.24, -n * 0.02)], true, 2.0, primary, 0.48 * fade);
+            push_polygon_stroke(out, &fxf, &[(cx, n * 0.20), (cx + n * 0.15, 0.), (cx - n * 0.15, 0.)],
+                true, 1., primary, 0.3 * stroke(progress, 1));
             push_hatch_rect(out, &fxf, -n * 0.30 * sign - n * 0.05, n * 0.10, n * 0.20, n * 0.18, 7.0, primary, 0.22 * fade);
         }
         _ => {
@@ -556,10 +601,14 @@ pub fn emit_fixed_geo_layer(
             let ox = ((seed % 3) as f32 - 1.0) * n * 0.08;
             let s = n * 0.17;
             let c = n * 0.075;
-            push_rect_fill(out, &fxf, ox, 0.0, s * 2.0, c, 0.0, accent, 0.38 * fade);
-            push_rect_fill(out, &fxf, ox, 0.0, c, s * 2.0, 0.0, accent, 0.38 * fade);
-            push_circle_stroke(out, &fxf, ox, 0.0, n * 0.30, 2.0, primary, 0.48 * fade);
-            push_circle_stroke(out, &fxf, ox, 0.0, n * 0.36, 1.0, primary, 0.22 * fade);
+            for (i, (width, height)) in [(2. * s, c), (c, 2. * s)].into_iter().enumerate() {
+                let extent = width * (1. - (1. - stagger(progress, i as u32, true)).powi(3));
+                push_rect_fill(out, &fxf, ox + (extent - width) * 0.5, 0., extent, height, 0., accent,
+                    0.7 * fill_alpha(progress, i as u32));
+            }
+            for (i, (r, weight, a)) in [(0.30, 2., 0.6), (0.36, 1., 0.25)].into_iter().enumerate() {
+                push_arc_stroke(out, &fxf, ox, 0., n * r, 0., TAU * stroke(progress, i as u32), 96, weight, primary, a);
+            }
             push_hatch_rect(out, &fxf, ox + n * 0.18, n * 0.14, n * 0.16, n * 0.16, 6.0, primary, 0.22 * fade);
         }
     }
@@ -654,6 +703,7 @@ pub fn emit_word_bg_shape(
     font_px: f32,
     layout_w: f32,
     is_chorus: bool,
+    camera_delta: (f32, f32),
     xf: &Transform2D,
     primary: [f32; 3],
     secondary: [f32; 3],
@@ -666,28 +716,23 @@ pub fn emit_word_bg_shape(
         |n, unit| n.wrapping_add(u32::from(unit)));
     let is_ch = is_chorus || (seed % 100) < 35;
     let thresh = if is_ch { 26 } else { 15 };
-    if (seed % 100) >= thresh {
+    if !placement.word_like || (placement.frame_hash & 1023) < 410 || (seed % 100) >= thresh {
         return;
     }
     let scale_m = if is_ch { 1.5 + (seed % 5) as f32 * 0.3 } else { 1.0 };
     let fw = (font_px * 2.5 * scale_m).max(layout_w * 0.12 * scale_m);
     let fh = (font_px * 1.8 * scale_m).max(layout_w * 0.08 * scale_m);
     let col = if seed % 2 == 0 { primary } else { secondary };
-    let alpha = ((if is_ch { 0.34 } else { 0.22 }) + (seed % 10) as f32 * 0.025).min(0.55);
+    let alpha = (if is_ch { 0.4 } else { 0.25 }) + (seed % 10) as f32 * 0.03;
 
-    let (cs, sn) = (placement.rotation.cos(), placement.rotation.sin());
-    let lxf = Transform2D {
-        origin_x: xf.origin_x + ((placement.x - xf.pivot_x) * xf.scale * xf.rot.cos() - (placement.y - xf.pivot_y) * xf.scale * xf.rot.sin()),
-        origin_y: xf.origin_y + ((placement.x - xf.pivot_x) * xf.scale * xf.rot.sin() + (placement.y - xf.pivot_y) * xf.scale * xf.rot.cos()),
-        pivot_x: 0.0,
-        pivot_y: 0.0,
-        scale: xf.scale,
-        rot: xf.rot + placement.rotation,
-    };
-    let _ = (cs, sn);
-
-    match seed % 5 {
-        0 => {
+    let depth = -0.5 - (seed % 5) as f32 * 0.1;
+    let lxf = xf.child(placement.x + camera_delta.0 * depth * 2.5,
+        placement.y + camera_delta.1 * depth * 2.5, placement.rotation, 1. + depth * 0.45);
+    let (divisor, kind) = if is_ch { (10, seed % 10) } else { (4, seed % 4) };
+    let hollow = if is_ch { kind < 9 } else { kind == 1 || kind == 2 };
+    let variant = if hollow { (seed / divisor + kind) % 4 } else { 4 + seed / divisor % 3 };
+    match variant {
+        3 => {
             // split-arches (famous double-arch behind `QQ` in official video!)
             let o = fw * 0.46;
             let s = (fw * 0.34).min(fh * 0.52);
@@ -705,7 +750,7 @@ pub fn emit_word_bg_shape(
             }
             push_line(out, &lxf, -o, fh * 0.42, o, fh * 0.42, 2.0, col, alpha * 0.72);
         }
-        1 => {
+        2 => {
             // orbit-crosshair
             let o = fw.min(fh) * 0.46;
             push_circle_stroke(out, &lxf, 0.0, 0.0, o, 1.5, col, alpha);
@@ -714,15 +759,15 @@ pub fn emit_word_bg_shape(
             push_line(out, &lxf, -fw * 0.62, 0.0, fw * 0.62, 0.0, 1.0, col, alpha * 0.64);
             push_line(out, &lxf, 0.0, -fh * 0.62, 0.0, fh * 0.62, 1.0, col, alpha * 0.64);
         }
-        2 => {
-            // straight-frame / rotated-frame
-            let rot = if seed % 2 == 0 { 0.0 } else { PI * 0.25 };
-            push_rect_stroke(out, &lxf, 0.0, 0.0, fw * 0.85, fh * 0.85, rot, (font_px * 0.02).max(1.5), col, alpha);
-            if is_ch {
-                push_rect_stroke(out, &lxf, 0.0, 0.0, fw * 1.05, fh * 1.05, rot, 1.0, col, alpha * 0.5);
+        0 | 1 => {
+            let rot = if variant == 0 { 0. } else { PI * 0.25 };
+            let size = if variant == 0 { 1. } else { 0.8 };
+            push_rect_stroke(out, &lxf, 0., 0., fw * size, fh * size, rot, (font_px * 0.02).max(1.5), col, alpha);
+            if is_ch && seed % 2 == 0 {
+                push_rect_stroke(out, &lxf, 0., 0., fw * size * 1.2, fh * size * 1.2, rot, 1., col, alpha * 0.5);
             }
         }
-        3 => {
+        5 => {
             // music-steps
             let heights = [0.24f32, 0.35, 0.20, 0.82, 0.30, 0.10, 0.23, 0.16];
             let step = fw / (heights.len() as f32 + 1.0);
@@ -733,11 +778,28 @@ pub fn emit_word_bg_shape(
                 push_line(out, &lxf, cx - step * 0.12, cy - fh * h_frac * 0.5, cx + step * 0.12, cy + fh * h_frac * 0.5, (fh * 0.025).max(2.0), c, alpha * 0.52);
             }
         }
+        6 => {
+            for i in 0..5 {
+                let v = i as f32;
+                let c = if i % 2 == 0 { accent } else { secondary };
+                let x = fw * (-0.34 + 0.17 * v);
+                push_polygon_stroke(out, &lxf, &[
+                    (x - fw * 0.16, -fh * (0.42 - v * 0.035)),
+                    (x, -fh * (0.08 - v * 0.025)),
+                    (x - fw * 0.015, fh * (0.35 + v * 0.035)),
+                ], false, (fh * 0.022).max(2.), c, alpha * 0.52);
+            }
+        }
         _ => {
-            // orb-hatch
-            let r = fw * 0.38;
-            push_circle_fill(out, &lxf, 0.0, 0.0, r, 0.08, col, alpha * 0.15, 0.0);
-            push_hatch_rect(out, &lxf, -r * 0.5, -r * 0.5, r, r, (fw * 0.05).max(5.0), col, alpha * 0.42);
+            let r = fw * 0.5;
+            push_circle_fill(out, &lxf, 0., 0., r, 0., col, alpha * 0.15, 0.);
+            let mut x = -r;
+            while x < r {
+                let dy = (r * r - x * x).max(0.).sqrt();
+                push_line(out, &lxf, x + r * 0.4, r * 0.4 - dy, x + r * 0.4, r * 0.4 + dy,
+                    1.5, col, alpha * 0.6);
+                x += (fw * 0.05).max(4.);
+            }
         }
     }
 }
@@ -775,18 +837,19 @@ pub fn emit_mg_geometry(
     emit_bg_mg_layer(out, seed, width, height, progress, xf, primary, secondary);
 
     // 3. Shot-specific primary geometric centerpiece (`ut`) + counter-rotating `fixedGeo` (`Yt`)
-    if matches!(shot_kind, ShotKind::TypeImpact | ShotKind::FragmentCollage | ShotKind::MaskReveal) {
-        let variant = (seed % 16) as u32;
-        let geo_rot = if matches!(variant, 6 | 8 | 9 | 14 | 15) {
+    if matches!(shot_kind, ShotKind::TypeImpact | ShotKind::FragmentCollage) {
+        let variant = seed % 100;
+        let geo_rot = if matches!(variant, 6 | 8 | 9 | 14..=17 | 20 | 22 | 23 | 24..) {
             0.0
         } else {
-            ((seed.wrapping_mul(13) % 360) as f32).to_radians()
+            (((u64::from(seed) * 13) % 360) as f32).to_radians()
         };
-        let mut gxf = *xf;
-        gxf.rot += geo_rot;
+        let gxf = xf.child(0., 0., geo_rot, 1.);
         let a_mul = 0.44 * fade;
 
-        match variant {
+        // Keep the prior compact recipes for extended artwork not yet ported.
+        let recipe = match variant { 0..=15 | 94 | 97 => variant, _ => seed % 16 };
+        match recipe {
             14 | 15 => {
                 // Official `Ke` isometric 3D extruded cubes (seen in reference f_01!)
                 let sgn = if seed % 2 == 0 { 1.0f32 } else { -1.0 };
@@ -801,13 +864,53 @@ pub fn emit_mg_geometry(
                 }
             }
             0 => {
-                push_circle_stroke(out, &gxf, 0.0, 0.0, p * 0.60, 4.0, primary, 0.65 * a_mul);
-                push_circle_stroke(out, &gxf, 0.0, 0.0, p * 0.58, 1.5, primary, 0.35 * a_mul);
-                for e in 0..32 {
-                    let ang = (e as f32 / 32.0) * TAU;
-                    let r0 = p * (0.30 + (e % 3) as f32 * 0.05);
-                    let r1 = p * 0.55;
-                    push_line(out, &gxf, ang.cos() * r0, ang.sin() * r0, ang.cos() * r1, ang.sin() * r1, 1.0, primary, (0.20 + (e % 2) as f32 * 0.10) * a_mul);
+                for (i, (r, sw, alpha)) in [(0.6, 6., 0.8), (0.58, 2., 0.4)].into_iter().enumerate() {
+                    push_arc_stroke(out, &gxf, 0., 0., p * r, 0., TAU * stroke(progress, i as u32), 144, sw, primary, alpha);
+                }
+                for i in 0..32 {
+                    let ang = i as f32 / 32. * TAU;
+                    let r0 = p * (0.30 + (i % 3) as f32 * 0.05);
+                    let r1 = r0 + (p * 0.55 - r0) * stroke(progress, i + 2);
+                    push_line(out, &gxf, ang.cos() * r0, ang.sin() * r0, ang.cos() * r1, ang.sin() * r1, 1., primary, 0.2 + (i % 2) as f32 * 0.1);
+                }
+            }
+            94 => {
+                let dx = (jitter(seed, 0, 521) - 0.5) * p * 0.2;
+                for sign in [-1., 1.] {
+                    let mut prev = (dx, -p * 0.52);
+                    for j in 1..=16 {
+                        let a = j as f32 / 16.;
+                        let b = 1. - a;
+                        let x = dx + sign * p * 3. * a * b * (b * 0.07 + a * 0.06);
+                        let y = -p * (0.52 * b.powi(3) + 1.08 * b * b * a + 0.9 * b * a * a + 0.27 * a.powi(3));
+                        push_line(out, &gxf, prev.0, prev.1, x, y, 2., secondary, 0.65 * stroke(progress, 0));
+                        prev = (x, y);
+                    }
+                    push_line(out, &gxf, dx + sign * p * 0.05, p * 0.2, dx + sign * p * 0.02, p * 0.12,
+                        1.5, primary, 0.5 * stroke(progress, if sign < 0. { 5 } else { 6 }));
+                }
+                for i in 0..4 {
+                    let start = jitter(seed, i, 523) * TAU;
+                    let radius = p * (0.14 + i as f32 * 0.13);
+                    push_arc_stroke(out, &gxf, dx, p * 0.25, radius, start,
+                        start + TAU * 0.72 * stroke(progress, i + 1), 72,
+                        if i == 0 { 2. } else { 1. }, if i % 2 == 0 { primary } else { secondary },
+                        0.5 - i as f32 * 0.09);
+                }
+            }
+            97 => {
+                let edge = (p * 0.92).max(width * 0.64);
+                let s = p * 0.24;
+                let top = -s * 0.7;
+                let base = s * 0.55;
+                triangle(out, &gxf, 0., top, base, s * 0.8, primary, 0.06 * fill_alpha(progress, 0));
+                push_polygon_stroke(out, &gxf, &[(0., top), (s * 0.8, base), (-s * 0.8, base)],
+                    true, 2., primary, 0.6 * stroke(progress, 0));
+                push_line(out, &gxf, -edge, s * 0.05 + p * 0.12, -s * 0.35, s * 0.05, 2.5, secondary, 0.6 * stroke(progress, 1));
+                for i in 0..4 {
+                    let y = p * (-0.1 + i as f32 * 0.09);
+                    push_line(out, &gxf, s * 0.4, s * 0.05 - p * 0.05, edge, y, 1.5,
+                        if i == 1 { secondary } else { primary }, (0.45 - i as f32 * 0.05) * stroke(progress, i + 2));
                 }
             }
             1 => {
@@ -955,7 +1058,7 @@ pub fn emit_mg_geometry(
 pub fn emit_segment_frame_decor(
     out: &mut Vec<PrimInstance>,
     placement: &Placement,
-    seg_text: &str,
+    _seg_text: &str,
     font_px: f32,
     t: f32,
     start_time: f32,
@@ -966,7 +1069,7 @@ pub fn emit_segment_frame_decor(
     if placement.role == Role::Decoration {
         return;
     }
-    let h = hash_str(&format!("{seg_text}:{}:frame-decor", placement.segment_index));
+    let h = placement.frame_hash;
     if ((h & 1023) as f32) / 1024.0 >= 0.40 {
         return;
     }
@@ -1245,4 +1348,26 @@ pub fn emit_outer_frame(out: &mut Vec<PrimInstance>, width: f32, height: f32, pr
 
     push_rect_fill(out, &xf, mx, height - my, 6.0, 6.0, PI * 0.25, primary, 0.72);
     push_four_star(out, &xf, width - mx - 14.0, height - my, 5.5, primary, 0.65);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn geometry_rotates_around_shot_origin_and_uses_distinct_salts() {
+        let parent = Transform2D { origin_x: 400., origin_y: 270., pivot_x: -150.,
+            pivot_y: 125., scale: 1.3, rot: 0.25 };
+        let fixed = parent.child(0., 0., -parent.rot, 1.);
+        assert_eq!(fixed.apply(0., 0.), parent.apply(0., 0.));
+        assert_eq!(fixed.rot, 0.);
+        let seed = hash_str("sonnet:sonnet-p0").wrapping_add(2 * 97);
+        assert_eq!(seed % 100, 0);
+        assert_eq!(mix_seed(seed, 0x9e3779b9) % 8, 5);
+        assert_eq!(mix_seed(seed, 0x85ebca6b) % 8, 7);
+        for i in 0..64 {
+            assert_eq!(stroke(0., i), 0.);
+            assert_eq!(stroke(1., i), 1.);
+        }
+    }
 }
